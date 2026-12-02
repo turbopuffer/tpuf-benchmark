@@ -112,6 +112,47 @@ func pageFloats(page parquet.Page, scratch *[]float32) []float32 {
 	return values
 }
 
+// int64s iterates the values of an int64 column, one per row.
+func (f *parquetFile) int64s(index int) (iter.Seq[int64], error) {
+	if err := f.checkColumn(index); err != nil {
+		return nil, err
+	}
+	return func(yield func(int64) bool) {
+		var scratch []int64
+		err := f.pages(index, func(page parquet.Page) bool {
+			for _, v := range pageInt64s(page, &scratch) {
+				if !yield(v) {
+					return false
+				}
+			}
+			return true
+		})
+		if err != nil {
+			panic(err)
+		}
+	}, nil
+}
+
+// pageInt64s returns a page's int64 leaf values, resolving dictionary indexes if present.
+func pageInt64s(page parquet.Page, scratch *[]int64) []int64 {
+	data := page.Data()
+	dict := page.Dictionary()
+	if dict == nil {
+		return data.Int64()
+	}
+	entryData := dict.Page().Data()
+	entries := entryData.Int64()
+	values := (*scratch)[:0]
+	for _, i := range data.Int32() {
+		if int(i) >= len(entries) {
+			panic(fmt.Errorf("dictionary index %d out of range [0, %d)", i, len(entries)))
+		}
+		values = append(values, entries[i])
+	}
+	*scratch = values
+	return values
+}
+
 // strings iterates the values of a string column, one per row.
 func (f *parquetFile) strings(index int) (iter.Seq[string], error) {
 	if err := f.checkColumn(index); err != nil {

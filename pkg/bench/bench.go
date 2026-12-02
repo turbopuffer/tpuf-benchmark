@@ -9,9 +9,11 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/turbopuffer/tpuf-benchmark/pkg/datasource"
 	"github.com/turbopuffer/tpuf-benchmark/pkg/output"
 	"github.com/turbopuffer/turbopuffer-go"
 	"github.com/turbopuffer/turbopuffer-go/option"
@@ -55,6 +57,8 @@ func (cfg *ServiceConfig) NewClient() turbopuffer.Client {
 // RuntimeConfig holds all user-provided runtime configuration for running a
 // benchmark.
 type RuntimeConfig struct {
+	// Queries, if non-empty, limits the query workloads to these names.
+	Queries                      []string
 	NamespacePrefix              string
 	NamespaceSetupConcurrency    int
 	NamespaceSetupConcurrencyMax int
@@ -124,6 +128,30 @@ func Run(
 		humanize.Bytes(uint64(totalLogicalBytes)),
 		humanize.Comma(totalRowCount))
 
+	if def.Setup.PinReplicas > 0 {
+		logger.NextStage(output.StageWarmingCache)
+		if err := pinNamespaces(ctx, logger, def.Setup.PinReplicas, namespaces...); err != nil {
+			return fmt.Errorf("failed to pin namespaces: %w", err)
+		}
+	}
+
+	// Load ground-truth query samples for any query workload with recall enabled.
+	groundTruthSamples := make(map[string][]datasource.QuerySample)
+	for name, workload := range def.Workloads.Query {
+		if workload.GroundTruth == "" {
+			continue
+		}
+		logger.Detailf("loading ground-truth queries (%s) for workload %q...", workload.GroundTruth, name)
+		samples, err := workload.recallSource.LoadGroundTruth(ctx, workload.GroundTruth)
+		if err != nil {
+			return fmt.Errorf("loading ground truth for workload %q: %w", name, err)
+		}
+		if len(samples) == 0 {
+			return fmt.Errorf("ground truth for workload %q is empty", name)
+		}
+		groundTruthSamples[name] = samples
+	}
+
 	if cfg.PurgeCache {
 		logger.NextStage(output.StagePurgingCache)
 		logger.Detailf("purging caches before starting benchmark...")
@@ -146,7 +174,7 @@ func Run(
 
 	if def.Setup.WaitForCacheHitRatio > 0 && len(def.Workloads.Query) > 0 {
 		logger.NextStage(output.StageWarmingCache)
-		if err := waitForWarmCache(ctx, logger, def.Setup.WaitForCacheHitRatio, def.Workloads.Query, namespaces...); err != nil {
+		if err := waitForWarmCache(ctx, logger, def.Setup.WaitForCacheHitRatio, def.Workloads.Query, groundTruthSamples, namespaces...); err != nil {
 			return err
 		}
 	}
@@ -187,6 +215,8 @@ func Run(
 		if err != nil {
 			return fmt.Errorf("failed to generate query load: %w", err)
 		}
+		samples := groundTruthSamples[queryWorkloadName]
+		var sampleIdx atomic.Uint64
 		for range queryWorkload.Concurrency {
 			wg.Go(func() {
 				for {
@@ -195,6 +225,30 @@ func Run(
 						return
 					case idx := <-queryLoad:
 						ns, size := namespaces[idx], sizes[idx]
+						if len(samples) > 0 {
+							sample := samples[(sampleIdx.Add(1)-1)%uint64(len(samples))]
+							performance, returnedIDs, clientTime, err := ns.QueryWithData(ctx, queryWorkload.MaxRetries, queryWorkload.QueryTemplate, sample, true)
+							if err != nil {
+								if !errors.Is(err, context.Canceled) {
+									logger.Errorf("error querying namespace %s: %v", ns.ID(), err)
+								}
+								return
+							} else if performance != nil {
+								recall10 := ComputeRecall(returnedIDs, sample.Neighbors, 10)
+								recall100 := ComputeRecall(returnedIDs, sample.Neighbors, 100)
+								reporter.ReportQueryWithRecall(
+									queryWorkloadName,
+									ns.ID(),
+									size,
+									clientTime,
+									performance,
+									recall10,
+									recall100,
+									true,
+								)
+							}
+							continue
+						}
 						performance, clientTime, err := ns.Query(ctx, queryWorkload.MaxRetries, queryWorkload.QueryTemplate)
 						if err != nil {
 							if !errors.Is(err, context.Canceled) {
@@ -265,10 +319,39 @@ func purgeCache(ctx context.Context, namespaces ...*Namespace) error {
 	return err
 }
 
+// pinNamespaces pins all given namespaces to the requested replica count and
+// waits until ready_replicas >= replicas on every namespace.
+func pinNamespaces(ctx context.Context, logger *output.Logger, replicas int, namespaces ...*Namespace) error {
+	logger.Detailf("pinning %d namespace(s) to %d replica(s)...", len(namespaces), replicas)
+	_, err := forEachNamespace(ctx, namespaces,
+		func(ctx context.Context, ns *Namespace) (struct{}, error) {
+			if err := ns.Pin(ctx, replicas); err != nil {
+				return struct{}{}, err
+			}
+			for {
+				ready, err := ns.ReadyPinReplicas(ctx)
+				if err != nil {
+					return struct{}{}, err
+				}
+				if ready >= replicas {
+					logger.Detailf("namespace %s pinned (%d/%d ready replicas)", ns.ID(), ready, replicas)
+					return struct{}{}, nil
+				}
+				logger.Detailf("waiting for namespace %s pinning (%d/%d ready replicas)...", ns.ID(), ready, replicas)
+				select {
+				case <-ctx.Done():
+					return struct{}{}, ctx.Err()
+				case <-time.After(10 * time.Second):
+				}
+			}
+		})
+	return err
+}
+
 // waitForWarmCache polls with workload queries until each workload reports a
 // cache hit ratio >= minCacheHitRatio for consecutiveWarmQueries consecutive
 // queries on every namespace.
-func waitForWarmCache(ctx context.Context, logger *output.Logger, minCacheHitRatio float64, queryWorkloads map[string]*QueryWorkload, namespaces ...*Namespace) error {
+func waitForWarmCache(ctx context.Context, logger *output.Logger, minCacheHitRatio float64, queryWorkloads map[string]*QueryWorkload, groundTruthSamples map[string][]datasource.QuerySample, namespaces ...*Namespace) error {
 	const consecutiveWarmQueries = 3
 	logger.Detailf("waiting for cache hit ratio >= %.2f (%d consecutive queries per workload)...", minCacheHitRatio, consecutiveWarmQueries)
 	_, err := forEachNamespace(ctx, namespaces,
@@ -280,10 +363,14 @@ func waitForWarmCache(ctx context.Context, logger *output.Logger, minCacheHitRat
 			consecutive := make(map[string]int, len(queryWorkloads))
 			for backoff := minBackoff; ; {
 				for name, workload := range queryWorkloads {
-					if consecutive[name] >= consecutiveWarmQueries {
+					if workload.SkipWarmup || consecutive[name] >= consecutiveWarmQueries {
 						continue
 					}
-					perf, _, err := ns.Query(ctx, 0, workload.QueryTemplate)
+					var data any
+					if samples := groundTruthSamples[name]; len(samples) > 0 {
+						data = samples[0]
+					}
+					perf, _, _, err := ns.QueryWithData(ctx, 0, workload.QueryTemplate, data, false)
 					if err != nil {
 						return struct{}{}, err
 					}
@@ -301,7 +388,10 @@ func waitForWarmCache(ctx context.Context, logger *output.Logger, minCacheHitRat
 					}
 				}
 				allDone := true
-				for name := range queryWorkloads {
+				for name, workload := range queryWorkloads {
+					if workload.SkipWarmup {
+						continue
+					}
 					if consecutive[name] < consecutiveWarmQueries {
 						allDone = false
 						break
@@ -426,9 +516,9 @@ func waitForIndexing(ctx context.Context, task *output.TaskProgress, namespaces 
 func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWorkload, task *output.TaskProgress) (<-chan int, error) {
 	queries := make(chan int)
 
-	// If the QPS is 0, never send any queries
+	// If neither unthrottled nor positive QPS, never send any queries.
 	qps := queryWorkload.QPS
-	if qps <= 0 {
+	if !queryWorkload.Unthrottled && qps <= 0 {
 		go func() {
 			<-ctx.Done()
 			close(queries)
@@ -476,6 +566,21 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 	}
 
 	// Start generating query load in the background
+	if queryWorkload.Unthrottled {
+		go func() {
+			defer close(queries)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case queries <- indexes[queryDistribution.NextIndex()]:
+				}
+			}
+		}()
+		task.Detailf("executing unthrottled queries at concurrency %d (%s distribution)", queryWorkload.Concurrency, queryWorkload.QueryDistribution)
+		return queries, nil
+	}
+
 	interval := time.Duration(float64(time.Second) * (1 / qps))
 	go func() {
 		tkr := time.NewTicker(interval)

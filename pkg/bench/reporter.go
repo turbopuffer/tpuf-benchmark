@@ -43,6 +43,9 @@ type queryReportEntry struct {
 	count            int64
 	throughput       float64
 	latencies        latencyPercentiles
+	hasRecall        bool
+	recallAt10       float64
+	recallAt100      float64
 }
 
 // upsertReportEntry holds report data for upserts.
@@ -56,13 +59,13 @@ type upsertReportEntry struct {
 
 // latencyPercentiles holds latency percentile values in milliseconds.
 type latencyPercentiles struct {
-	min int64
-	p10 int64
-	p25 int64
-	p50 int64
-	p75 int64
-	p90 int64
-	p95 int64
+	min  int64
+	p10  int64
+	p25  int64
+	p50  int64
+	p75  int64
+	p90  int64
+	p95  int64
 	p99  int64
 	p999 int64
 	max  int64
@@ -71,7 +74,10 @@ type latencyPercentiles struct {
 // queryWorkloadMetrics holds per-cache-temperature histograms for a single
 // named query workload.
 type queryWorkloadMetrics struct {
-	latencies map[CacheTemperature]*metricsReporter
+	latencies    map[CacheTemperature]*metricsReporter
+	recall10Sum  float64
+	recall100Sum float64
+	recallCount  int64
 }
 
 func newQueryWorkloadMetrics() *queryWorkloadMetrics {
@@ -158,13 +164,13 @@ func (m *metricsReporter) Percentiles() latencyPercentiles {
 // percentilesFromDigest extracts the standard percentile set from a TDigest.
 func percentilesFromDigest(d *tdigest.TDigest) latencyPercentiles {
 	return latencyPercentiles{
-		min: int64(d.Quantile(0.0)),
-		p10: int64(d.Quantile(0.10)),
-		p25: int64(d.Quantile(0.25)),
-		p50: int64(d.Quantile(0.50)),
-		p75: int64(d.Quantile(0.75)),
-		p90: int64(d.Quantile(0.90)),
-		p95: int64(d.Quantile(0.95)),
+		min:  int64(d.Quantile(0.0)),
+		p10:  int64(d.Quantile(0.10)),
+		p25:  int64(d.Quantile(0.25)),
+		p50:  int64(d.Quantile(0.50)),
+		p75:  int64(d.Quantile(0.75)),
+		p90:  int64(d.Quantile(0.90)),
+		p95:  int64(d.Quantile(0.95)),
 		p99:  int64(d.Quantile(0.99)),
 		p999: int64(d.Quantile(0.999)),
 		max:  int64(d.Quantile(1.0)),
@@ -299,6 +305,32 @@ func (r *Reporter) getOrCreateUpsertMetrics(workload string) *upsertWorkloadMetr
 	return um
 }
 
+// ComputeRecall computes recall@k between returned document IDs and ground-truth
+// neighbor IDs (both ordered closest-first).
+func ComputeRecall(returned, truth []int64, k int) float64 {
+	if k <= 0 || len(truth) == 0 {
+		return 0
+	}
+	truthLimit := min(k, len(truth))
+	truthSet := make(map[int64]struct{}, truthLimit)
+	for _, id := range truth[:truthLimit] {
+		truthSet[id] = struct{}{}
+	}
+	retLimit := min(k, len(returned))
+	seen := make(map[int64]struct{}, retLimit)
+	hits := 0
+	for _, id := range returned[:retLimit] {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, ok := truthSet[id]; ok {
+			hits++
+		}
+	}
+	return float64(hits) / float64(truthLimit)
+}
+
 // ReportQuery reports the results of a single query.
 func (r *Reporter) ReportQuery(
 	workload string,
@@ -307,6 +339,21 @@ func (r *Reporter) ReportQuery(
 	clientDuration time.Duration,
 	performance *turbopuffer.QueryPerformance,
 ) error {
+	return r.ReportQueryWithRecall(workload, namespace, size, clientDuration, performance, 0, 0, false)
+}
+
+// ReportQueryWithRecall reports the results of a single query along with
+// optional recall@10 and recall@100 measurements.
+func (r *Reporter) ReportQueryWithRecall(
+	workload string,
+	namespace string,
+	size int,
+	clientDuration time.Duration,
+	performance *turbopuffer.QueryPerformance,
+	recall10 float64,
+	recall100 float64,
+	hasRecall bool,
+) error {
 	r.Lock()
 	defer r.Unlock()
 
@@ -314,6 +361,11 @@ func (r *Reporter) ReportQuery(
 	temp := CacheTemperature(performance.CacheTemperature)
 	ms := float64(clientDuration.Milliseconds())
 	qm.latencies[temp].Record(ms)
+	if hasRecall {
+		qm.recall10Sum += recall10
+		qm.recall100Sum += recall100
+		qm.recallCount++
+	}
 	r.promQueryHist.WithLabelValues(workload, string(temp)).Observe(ms)
 
 	if r.queriesCSV != nil {
@@ -462,12 +514,18 @@ func (r *Reporter) buildReportData(allPeriods bool, dur time.Duration) benchmark
 		}
 		if combinedCount > 0 {
 			d := combined.Digest()
-			entries = append(entries, queryReportEntry{
+			entry := queryReportEntry{
 				cacheTemperature: "combined",
 				count:            combinedCount,
 				throughput:       float64(combinedCount) / dur.Seconds(),
 				latencies:        percentilesFromDigest(&d),
-			})
+			}
+			if qm.recallCount > 0 {
+				entry.hasRecall = true
+				entry.recallAt10 = qm.recall10Sum / float64(qm.recallCount)
+				entry.recallAt100 = qm.recall100Sum / float64(qm.recallCount)
+			}
+			entries = append(entries, entry)
 		}
 		data.queryReports[workload] = entries
 	}
@@ -565,6 +623,9 @@ func logQueryReports(w io.Writer, p string, reports map[string][]queryReportEntr
 			fmt.Fprintf(w, "%s       count: %d\n", p, qr.count)
 			fmt.Fprintf(w, "%s       throughput: %.1f queries/sec\n", p, qr.throughput)
 			fmt.Fprintf(w, "%s       latencies: %s\n", p, formatLatencies(qr.latencies))
+			if qr.hasRecall {
+				fmt.Fprintf(w, "%s       recall: recall@10=%.4f, recall@100=%.4f\n", p, qr.recallAt10, qr.recallAt100)
+			}
 		}
 	}
 }
@@ -645,6 +706,10 @@ func (r *Reporter) generateJSONReport(dur time.Duration) map[string]any {
 			if combined.cumulativeCount > 0 {
 				workloadMap["combined"] = metricsToJSON(combined, dur)
 			}
+			if qm.recallCount > 0 {
+				workloadMap["recall_at_10"] = qm.recall10Sum / float64(qm.recallCount)
+				workloadMap["recall_at_100"] = qm.recall100Sum / float64(qm.recallCount)
+			}
 			queriesMap[workload] = workloadMap
 		}
 		result["queries"] = queriesMap
@@ -673,13 +738,13 @@ func (r *Reporter) generateJSONReport(dur time.Duration) map[string]any {
 func metricsToJSON(m *metricsReporter, dur time.Duration) map[string]any {
 	d := m.cumulative.Digest()
 	latencies := map[string]int64{
-		"min": int64(d.Quantile(0.0)),
-		"p10": int64(d.Quantile(0.10)),
-		"p25": int64(d.Quantile(0.25)),
-		"p50": int64(d.Quantile(0.50)),
-		"p75": int64(d.Quantile(0.75)),
-		"p90": int64(d.Quantile(0.90)),
-		"p95": int64(d.Quantile(0.95)),
+		"min":  int64(d.Quantile(0.0)),
+		"p10":  int64(d.Quantile(0.10)),
+		"p25":  int64(d.Quantile(0.25)),
+		"p50":  int64(d.Quantile(0.50)),
+		"p75":  int64(d.Quantile(0.75)),
+		"p90":  int64(d.Quantile(0.90)),
+		"p95":  int64(d.Quantile(0.95)),
 		"p99":  int64(d.Quantile(0.99)),
 		"p999": int64(d.Quantile(0.999)),
 		"max":  int64(d.Quantile(1.0)),
