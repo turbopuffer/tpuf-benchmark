@@ -3,6 +3,7 @@ package datasource
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"iter"
@@ -11,7 +12,11 @@ import (
 	"sync/atomic"
 	"text/template"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/encoding/rle"
+	"github.com/parquet-go/parquet-go/encoding/thrift"
+	"github.com/parquet-go/parquet-go/format"
 )
 
 const vdbbenchBaseURL = "https://assets.zilliz.com/benchmark"
@@ -270,34 +275,199 @@ func parseVDBBenchTestQueries(mmapped *MemoryMappedFile, dims int) ([]vdbTestQue
 	return out, nil
 }
 
-type vdbNeighborsRow struct {
-	ID        int64   `parquet:"id"`
-	Neighbors []int64 `parquet:"neighbors_id,list"`
-}
-
 func parseVDBBenchNeighbors(mmapped *MemoryMappedFile) (map[int64][]int64, error) {
-	pf, err := parquet.OpenFile(bytes.NewReader(mmapped.Data), int64(len(mmapped.Data)))
+	f, err := openParquetFile(mmapped)
 	if err != nil {
 		return nil, fmt.Errorf("opening neighbors parquet: %w", err)
 	}
-	reader := parquet.NewGenericReader[vdbNeighborsRow](pf)
-	defer reader.Close()
+	idSeq, err := f.int64s(0)
+	if err != nil {
+		return nil, fmt.Errorf("reading id column: %w", err)
+	}
+	ids := make([]int64, 0, f.numRows())
+	for id := range idSeq {
+		ids = append(ids, id)
+	}
 
-	result := make(map[int64][]int64, pf.NumRows())
-	buf := make([]vdbNeighborsRow, 128)
-	for {
-		n, err := reader.Read(buf)
-		for i := range n {
-			neighbors := make([]int64, len(buf[i].Neighbors))
-			copy(neighbors, buf[i].Neighbors)
-			result[buf[i].ID] = neighbors
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("reading neighbors parquet: %w", err)
-		}
+	lists, err := readInt64ListColumn(f.file, mmapped.Data, 1)
+	if err != nil {
+		return nil, fmt.Errorf("reading neighbors_id column: %w", err)
+	}
+	if len(lists) != len(ids) {
+		return nil, fmt.Errorf("neighbors parquet row count mismatch: %d ids vs %d neighbor lists", len(ids), len(lists))
+	}
+
+	result := make(map[int64][]int64, len(ids))
+	for i, id := range ids {
+		result[id] = lists[i]
 	}
 	return result, nil
+}
+
+// readInt64ListColumn reads a repeated int64 list column (e.g. Arrow's
+// list<item: int64>) by grouping leaf values on repetition_level == 0.
+// Falls back to direct DataPageV2 decoding when parquet-go's RLE level decoder
+// trips on large bit-packed definition level blocks (seen in Zilliz's
+// neighbors_head_1p.parquet).
+func readInt64ListColumn(pf *parquet.File, raw []byte, colIdx int) ([][]int64, error) {
+	lists, err := readInt64ListColumnViaPages(pf, colIdx)
+	if err == nil {
+		return lists, nil
+	}
+	return readInt64ListColumnV2(pf, raw, colIdx)
+}
+
+func readInt64ListColumnViaPages(pf *parquet.File, colIdx int) ([][]int64, error) {
+	var lists [][]int64
+	var cur []int64
+	hasCur := false
+	buf := make([]parquet.Value, 4096)
+
+	for _, rg := range pf.RowGroups() {
+		pages := rg.ColumnChunks()[colIdx].Pages()
+		for {
+			page, err := pages.ReadPage()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				pages.Close()
+				return nil, err
+			}
+			vr := page.Values()
+			for {
+				n, rerr := vr.ReadValues(buf)
+				for i := range n {
+					v := buf[i]
+					if v.RepetitionLevel() == 0 {
+						if hasCur {
+							lists = append(lists, cur)
+						}
+						cur = make([]int64, 0, 100)
+						hasCur = true
+					}
+					if !v.IsNull() {
+						cur = append(cur, v.Int64())
+					}
+				}
+				if rerr == io.EOF {
+					break
+				}
+				if rerr != nil {
+					parquet.Release(page)
+					pages.Close()
+					return nil, rerr
+				}
+			}
+			parquet.Release(page)
+		}
+		if err := pages.Close(); err != nil {
+			return nil, err
+		}
+	}
+	if hasCur {
+		lists = append(lists, cur)
+	}
+	return lists, nil
+}
+
+func readInt64ListColumnV2(pf *parquet.File, raw []byte, colIdx int) ([][]int64, error) {
+	md := pf.Metadata()
+	var lists [][]int64
+	var cur []int64
+	hasCur := false
+
+	repEnc := rle.Encoding{BitWidth: 1}
+	proto := thrift.CompactProtocol{}
+
+	for _, rg := range md.RowGroups {
+		col := rg.Columns[colIdx].MetaData
+		off := col.DataPageOffset
+		end := off + col.TotalCompressedSize
+		if col.DictionaryPageOffset > 0 && col.DictionaryPageOffset < off {
+			end = col.DictionaryPageOffset + col.TotalCompressedSize
+		}
+
+		var valuesRead int64
+		for valuesRead < col.NumValues && off < end {
+			r := bytes.NewReader(raw[off:])
+			var hdr format.PageHeader
+			if err := thrift.NewDecoder(proto.NewReader(r)).Decode(&hdr); err != nil {
+				return nil, fmt.Errorf("decoding page header at offset %d: %w", off, err)
+			}
+			headerLen := int64(len(raw[off:])) - int64(r.Len())
+			bodyStart := off + headerLen
+			bodyEnd := bodyStart + int64(hdr.CompressedPageSize)
+			if bodyEnd > int64(len(raw)) {
+				return nil, fmt.Errorf("page body exceeds file size at offset %d", off)
+			}
+			off = bodyEnd
+
+			if hdr.Type != format.DataPageV2 || !hdr.DataPageHeaderV2.Valid {
+				return nil, fmt.Errorf("unsupported page type %v in DataPageV2 fallback", hdr.Type)
+			}
+			v2 := hdr.DataPageHeaderV2.V
+			if v2.NumNulls != 0 {
+				return nil, fmt.Errorf("DataPageV2 fallback does not support nulls (num_nulls=%d)", v2.NumNulls)
+			}
+			if v2.Encoding != format.Plain {
+				return nil, fmt.Errorf("DataPageV2 fallback only supports PLAIN encoding (got %v)", v2.Encoding)
+			}
+
+			body := raw[bodyStart:bodyEnd]
+			repLen := int64(v2.RepetitionLevelsByteLength)
+			defLen := int64(v2.DefinitionLevelsByteLength)
+			if repLen+defLen > int64(len(body)) {
+				return nil, fmt.Errorf("invalid level lengths in DataPageV2")
+			}
+
+			repLevels, err := repEnc.DecodeLevels(nil, body[:repLen])
+			if err != nil {
+				return nil, fmt.Errorf("decoding repetition levels: %w", err)
+			}
+			if len(repLevels) < int(v2.NumValues) {
+				return nil, fmt.Errorf("short repetition levels: got %d, want %d", len(repLevels), v2.NumValues)
+			}
+
+			valPayload := body[repLen+defLen:]
+			isCompressed := !v2.IsCompressed.Valid || v2.IsCompressed.V
+			if isCompressed && col.Codec != format.Uncompressed {
+				switch col.Codec {
+				case format.Zstd:
+					zr, err := zstd.NewReader(bytes.NewReader(valPayload))
+					if err != nil {
+						return nil, fmt.Errorf("creating zstd reader: %w", err)
+					}
+					valPayload, err = io.ReadAll(zr)
+					zr.Close()
+					if err != nil {
+						return nil, fmt.Errorf("decompressing zstd page: %w", err)
+					}
+				default:
+					return nil, fmt.Errorf("unsupported codec %v in DataPageV2 fallback", col.Codec)
+				}
+			}
+
+			nVals := int(v2.NumValues)
+			if len(valPayload) < nVals*8 {
+				return nil, fmt.Errorf("short int64 payload: got %d bytes, want %d", len(valPayload), nVals*8)
+			}
+			for i := range nVals {
+				if repLevels[i] == 0 {
+					if hasCur {
+						lists = append(lists, cur)
+					}
+					cur = make([]int64, 0, 100)
+					hasCur = true
+				}
+				v := int64(binary.LittleEndian.Uint64(valPayload[i*8:]))
+				cur = append(cur, v)
+			}
+			valuesRead += int64(nVals)
+		}
+	}
+	if hasCur {
+		lists = append(lists, cur)
+	}
+	return lists, nil
 }

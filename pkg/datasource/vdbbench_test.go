@@ -96,9 +96,13 @@ func TestParseVDBBenchParquet(t *testing.T) {
 		t.Fatalf("unexpected row 1: %+v", got[1])
 	}
 
+	type testNeighborsRow struct {
+		ID        int64   `parquet:"id"`
+		Neighbors []int64 `parquet:"neighbors_id,list"`
+	}
 	var gtBuf bytes.Buffer
-	gw := parquet.NewGenericWriter[vdbNeighborsRow](&gtBuf)
-	if _, err := gw.Write([]vdbNeighborsRow{
+	gw := parquet.NewGenericWriter[testNeighborsRow](&gtBuf)
+	if _, err := gw.Write([]testNeighborsRow{
 		{ID: 0, Neighbors: []int64{42, 99, 7}},
 		{ID: 1, Neighbors: []int64{99, 12, 42}},
 	}); err != nil {
