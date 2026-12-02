@@ -1,0 +1,97 @@
+name = "vdbbench_cohere_10m_f16"
+namespaces = 1
+duration = "2m"
+description = """
+VectorDBBench Cohere 10M (768D, cosine_distance, f16 vectors, 1 pinned replica).
+
+Mirrors VectorDBBench Performance768D10M (unfiltered), Performance768D10M1P
+(1% filtered / 99% pass), and Performance768D10M99P (99% filtered / 1% pass),
+plus a low-QPS cold-read workload (disable_cache = true). Run individual cases
+against the same namespace with --queries (e.g. --queries unfiltered).
+"""
+
+[setup]
+wait_for_indexing = true
+pin_replicas = 1
+wait_for_cache_hit_ratio = 1.00
+document_count = 10_000_000
+datasource = "VDBBenchCohere10M"
+document_template = """
+{{ $r := vdb_row }}
+{
+    "id": {{ $r.ID }},
+    "vector": {{ $r.Vector }}
+}
+"""
+upsert_template = """
+{
+    "upsert_rows": [
+        {{ .UpsertBatchPlaceholder }}
+    ],
+    "distance_metric": "cosine_distance",
+    "disable_backpressure": true,
+    "schema": {
+        "vector": {"type": "[768]f16", "ann": true}
+    }
+}
+"""
+
+[workload.query.unfiltered]
+datasource = "VDBBenchCohere10M"
+ground_truth = "unfiltered"
+unthrottled = true
+concurrency = 64
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ .Vector }}],
+    "consistency": {"level": "eventual"},
+    "__debug_settings": {"probes_min": 300, "probes_max": 300}
+}
+"""
+
+[workload.query.filter_1p]
+datasource = "VDBBenchCohere10M"
+ground_truth = "1p"
+unthrottled = true
+concurrency = 64
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ .Vector }}],
+    "filters": ["id", "Gte", 100000],
+    "consistency": {"level": "eventual"},
+    "__debug_settings": {"probes_min": 300, "probes_max": 300}
+}
+"""
+
+[workload.query.filter_99p]
+datasource = "VDBBenchCohere10M"
+ground_truth = "99p"
+unthrottled = true
+concurrency = 64
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ .Vector }}],
+    "filters": ["id", "Gte", 9900000],
+    "consistency": {"level": "eventual"},
+    "__debug_settings": {"probes_min": 300, "probes_max": 300}
+}
+"""
+
+[workload.query.cold]
+datasource = "VDBBenchCohere10M"
+ground_truth = "unfiltered"
+qps = 8
+concurrency = 8
+skip_warmup = true
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ .Vector }}],
+    "consistency": {"level": "eventual"},
+    "disable_cache": true,
+    "__debug_settings": {"probes_min": 300, "probes_max": 300}
+}
+"""

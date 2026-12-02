@@ -16,6 +16,21 @@ type Source interface {
 	FuncMap(ctx context.Context) template.FuncMap
 }
 
+// QuerySample represents a single benchmark query vector paired with its
+// ground-truth nearest-neighbor document IDs (ordered closest-first).
+type QuerySample struct {
+	ID        int64
+	Vector    string
+	Neighbors []int64
+}
+
+// RecallSource is an optional interface implemented by datasources that
+// provide paired test queries and ground-truth neighbor IDs for recall
+// evaluation.
+type RecallSource interface {
+	LoadGroundTruth(ctx context.Context, variant string) ([]QuerySample, error)
+}
+
 // Kind references a datasource for a workload.
 type Kind string
 
@@ -25,12 +40,22 @@ const (
 	DatasourceCohereMSMarco             Kind = "CohereMSMarco"
 	DatasourceDeep1B                    Kind = "Deep1B"
 	DatasourceTPCHLineitemSF10          Kind = "TPCHLineitemSF10"
+	DatasourceVDBBenchCohere1M          Kind = "VDBBenchCohere1M"
+	DatasourceVDBBenchCohere10M         Kind = "VDBBenchCohere10M"
+	DatasourceVDBBenchLAION100M         Kind = "VDBBenchLAION100M"
 )
 
 // Valid returns true if the value is a known datasource ID.
 func (v Kind) Valid() bool {
 	switch v {
-	case DatasourceRandom, DatasourceCohereWikipediaEmbeddings, DatasourceCohereMSMarco, DatasourceDeep1B, DatasourceTPCHLineitemSF10:
+	case DatasourceRandom,
+		DatasourceCohereWikipediaEmbeddings,
+		DatasourceCohereMSMarco,
+		DatasourceDeep1B,
+		DatasourceTPCHLineitemSF10,
+		DatasourceVDBBenchCohere1M,
+		DatasourceVDBBenchCohere10M,
+		DatasourceVDBBenchLAION100M:
 		return true
 	default:
 		return false
@@ -42,7 +67,17 @@ func (v Kind) Valid() bool {
 func (v *Kind) UnmarshalText(text []byte) error {
 	s := Kind(strings.TrimSpace(string(text)))
 	if !s.Valid() {
-		return fmt.Errorf("data source must be one of %q, %q, %q, %q, or %q", DatasourceRandom, DatasourceCohereWikipediaEmbeddings, DatasourceCohereMSMarco, DatasourceDeep1B, DatasourceTPCHLineitemSF10)
+		return fmt.Errorf(
+			"data source must be one of %q, %q, %q, %q, %q, %q, %q, or %q",
+			DatasourceRandom,
+			DatasourceCohereWikipediaEmbeddings,
+			DatasourceCohereMSMarco,
+			DatasourceDeep1B,
+			DatasourceTPCHLineitemSF10,
+			DatasourceVDBBenchCohere1M,
+			DatasourceVDBBenchCohere10M,
+			DatasourceVDBBenchLAION100M,
+		)
 	}
 	*v = s
 	return nil
@@ -75,6 +110,12 @@ func Make(ctx context.Context, src Kind, cfg Config) Source {
 		return Deep1B(ctx, cfg)
 	case DatasourceTPCHLineitemSF10:
 		return TPCHLineitem(ctx, 10)
+	case DatasourceVDBBenchCohere1M:
+		return VDBBenchCohere1M(ctx, cfg)
+	case DatasourceVDBBenchCohere10M:
+		return VDBBenchCohere10M(ctx, cfg)
+	case DatasourceVDBBenchLAION100M:
+		return VDBBenchLAION100M(ctx, cfg)
 	default:
 		panic(fmt.Errorf("unknown datasource %q", src))
 	}

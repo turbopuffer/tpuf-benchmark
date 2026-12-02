@@ -1,0 +1,66 @@
+name = "vdbbench_laion_100m_f16"
+namespaces = 1
+duration = "2m"
+description = """
+VectorDBBench LAION 100M (768D, euclidean_squared, f16 vectors, 2 pinned replicas).
+
+Same workload as vdbbench-laion-100m-f32.toml with f16 vector storage (~151 GB
+vs. ~302 GB, halving pinning cost) plus a low-QPS cold-read workload
+(disable_cache = true). Run individual cases with --queries (e.g. --queries unfiltered).
+"""
+
+[setup]
+wait_for_indexing = true
+pin_replicas = 2
+wait_for_cache_hit_ratio = 1.00
+document_count = 100_000_000
+datasource = "VDBBenchLAION100M"
+document_template = """
+{{ $r := vdb_row }}
+{
+    "id": {{ $r.ID }},
+    "vector": {{ $r.Vector }}
+}
+"""
+upsert_template = """
+{
+    "upsert_rows": [
+        {{ .UpsertBatchPlaceholder }}
+    ],
+    "distance_metric": "euclidean_squared",
+    "disable_backpressure": true,
+    "schema": {
+        "vector": {"type": "[768]f16", "ann": true}
+    }
+}
+"""
+
+[workload.query.unfiltered]
+datasource = "VDBBenchLAION100M"
+ground_truth = "unfiltered"
+unthrottled = true
+concurrency = 120
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ .Vector }}],
+    "consistency": {"level": "eventual"},
+    "__debug_settings": {"probes_min": 240, "probes_max": 240}
+}
+"""
+
+[workload.query.cold]
+datasource = "VDBBenchLAION100M"
+ground_truth = "unfiltered"
+qps = 8
+concurrency = 8
+skip_warmup = true
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ .Vector }}],
+    "consistency": {"level": "eventual"},
+    "disable_cache": true,
+    "__debug_settings": {"probes_min": 240, "probes_max": 240}
+}
+"""

@@ -3,10 +3,12 @@ package bench
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/turbopuffer/turbopuffer-go"
@@ -214,14 +216,33 @@ func (n *Namespace) UpsertPrerendered(
 // client time duration if successful, i.e. we don't care about the actual
 // query result.
 func (n *Namespace) Query(ctx context.Context, maxRetries int, queryTmpl Template) (*turbopuffer.QueryPerformance, time.Duration, error) {
-	var buf bytes.Buffer
-	if err := queryTmpl.Execute(&buf, nil); err != nil {
-		return nil, 0, fmt.Errorf("failed to execute query template: %w", err)
-	}
-	return n.queryRaw(ctx, maxRetries, buf.Bytes())
+	perf, _, elapsed, err := n.QueryWithData(ctx, maxRetries, queryTmpl, nil, false)
+	return perf, elapsed, err
 }
 
-func (n *Namespace) queryRaw(ctx context.Context, maxRetries int, body []byte) (*turbopuffer.QueryPerformance, time.Duration, error) {
+// QueryWithData renders queryTmpl with data and executes the query. When
+// extractIDs is true, the returned row IDs are parsed and returned in rank
+// order for recall evaluation.
+func (n *Namespace) QueryWithData(
+	ctx context.Context,
+	maxRetries int,
+	queryTmpl Template,
+	data any,
+	extractIDs bool,
+) (*turbopuffer.QueryPerformance, []int64, time.Duration, error) {
+	var buf bytes.Buffer
+	if err := queryTmpl.Execute(&buf, data); err != nil {
+		return nil, nil, 0, fmt.Errorf("failed to execute query template: %w", err)
+	}
+	return n.queryRaw(ctx, maxRetries, buf.Bytes(), extractIDs)
+}
+
+func (n *Namespace) queryRaw(
+	ctx context.Context,
+	maxRetries int,
+	body []byte,
+	extractIDs bool,
+) (*turbopuffer.QueryPerformance, []int64, time.Duration, error) {
 	var response turbopuffer.NamespaceQueryResponse
 	var opts []option.RequestOption
 	if maxRetries != 0 {
@@ -232,13 +253,83 @@ func (n *Namespace) queryRaw(ctx context.Context, maxRetries int, body []byte) (
 	if err := n.client.Post(ctx, url, body, &response, opts...); err != nil {
 		var apiErr *turbopuffer.Error
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-			return nil, 0, nil
+			return nil, nil, 0, nil
 		}
-		return nil, 0, fmt.Errorf("failed to query namespace: %w", err)
+		return nil, nil, 0, fmt.Errorf("failed to query namespace: %w", err)
 	}
 	elapsed := time.Since(start)
 
-	return &response.Performance, elapsed, nil
+	var ids []int64
+	if extractIDs {
+		ids = make([]int64, 0, len(response.Rows))
+		for _, row := range response.Rows {
+			idVal, ok := row["id"]
+			if !ok {
+				continue
+			}
+			if id, ok := parseRowID(idVal); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+
+	return &response.Performance, ids, elapsed, nil
+}
+
+func parseRowID(v any) (int64, bool) {
+	switch id := v.(type) {
+	case int64:
+		return id, true
+	case uint64:
+		return int64(id), true
+	case float64:
+		return int64(id), true
+	case json.Number:
+		n, err := id.Int64()
+		return n, err == nil
+	case respjson.Number:
+		n, err := id.Int64()
+		return n, err == nil
+	case string:
+		n, err := strconv.ParseInt(id, 10, 64)
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+// Pin pins the namespace with the requested replica count via PATCH metadata.
+func (n *Namespace) Pin(ctx context.Context, replicas int) error {
+	url := fmt.Sprintf("/v1/namespaces/%s/metadata", n.ID())
+	body := map[string]any{
+		"pinning": map[string]any{
+			"replicas": replicas,
+		},
+	}
+	if err := n.client.Patch(ctx, url, body, nil); err != nil {
+		return fmt.Errorf("failed to pin namespace %s to %d replica(s): %w", n.ID(), replicas, err)
+	}
+	return nil
+}
+
+// ReadyPinReplicas returns the number of warm, ready pinned replicas reported
+// by GET /v1/namespaces/<id>/metadata.
+func (n *Namespace) ReadyPinReplicas(ctx context.Context) (int, error) {
+	url := fmt.Sprintf("/v1/namespaces/%s/metadata", n.ID())
+	var resp struct {
+		Pinning *struct {
+			Status *struct {
+				ReadyReplicas int `json:"ready_replicas"`
+			} `json:"status"`
+		} `json:"pinning"`
+	}
+	if err := n.client.Get(ctx, url, nil, &resp); err != nil {
+		return 0, fmt.Errorf("failed to read pinning metadata for %s: %w", n.ID(), err)
+	}
+	if resp.Pinning == nil || resp.Pinning.Status == nil {
+		return 0, nil
+	}
+	return resp.Pinning.Status.ReadyReplicas, nil
 }
 
 // Metadata queries for namespace metadata.

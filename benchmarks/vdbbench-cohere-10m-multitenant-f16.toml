@@ -1,0 +1,84 @@
+name = "vdbbench_cohere_10m_multitenant_f16"
+namespaces = 1000
+duration = "2m"
+description = """
+VectorDBBench CloudMultiTenantSearchCase on Cohere 10M (768D, cosine_distance,
+f16 vectors, 1,000 tenant namespaces x 10,000 docs, Serverless / unpinned).
+
+Models tenant isolation using turbopuffer's native namespace-per-tenant
+primitive instead of filtering by tenant_id inside a single collection. Includes
+uniform (matching VDBBench), pareto (hot-tenant skew), and cold (disable_cache)
+query workloads selectable via --queries.
+"""
+
+[setup]
+wait_for_indexing = true
+warm_cache = true
+wait_for_cache_hit_ratio = 1.00
+document_count = 10_000_000
+namespace_size_distribution = "uniform"
+datasource = "VDBBenchCohere10M"
+document_template = """
+{{ $r := vdb_row }}
+{
+    "id": {{ $r.ID }},
+    "vector": {{ $r.Vector }}
+}
+"""
+upsert_template = """
+{
+    "upsert_rows": [
+        {{ .UpsertBatchPlaceholder }}
+    ],
+    "distance_metric": "cosine_distance",
+    "disable_backpressure": true,
+    "schema": {
+        "vector": {"type": "[768]f16", "ann": true}
+    }
+}
+"""
+
+[workload.query.uniform]
+datasource = "VDBBenchCohere10M"
+unthrottled = true
+concurrency = 64
+query_distribution = "uniform"
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ test_vector }}],
+    "consistency": {"level": "eventual"},
+    "__debug_settings": {"probes_min": 300, "probes_max": 300}
+}
+"""
+
+[workload.query.pareto]
+datasource = "VDBBenchCohere10M"
+unthrottled = true
+concurrency = 64
+query_distribution = "pareto"
+query_pareto_alpha = 1.5
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ test_vector }}],
+    "consistency": {"level": "eventual"},
+    "__debug_settings": {"probes_min": 300, "probes_max": 300}
+}
+"""
+
+[workload.query.cold]
+datasource = "VDBBenchCohere10M"
+qps = 8
+concurrency = 8
+query_distribution = "uniform"
+skip_warmup = true
+template = """
+{
+    "top_k": 100,
+    "rank_by": ["vector", "ANN", {{ test_vector }}],
+    "consistency": {"level": "eventual"},
+    "disable_cache": true,
+    "__debug_settings": {"probes_min": 300, "probes_max": 300}
+}
+"""

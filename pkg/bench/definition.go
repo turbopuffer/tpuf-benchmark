@@ -76,7 +76,10 @@ type SetupDefinition struct {
 	DocumentTemplate Template        `toml:"document_template"`
 	UpsertTemplate   Template        `toml:"upsert_template"`
 	WaitForIndexing  bool            `toml:"wait_for_indexing,omitempty"`
-	WarmCache        bool            `toml:"warm_cache,omitempty"`
+	// PinReplicas, if > 0, pins each namespace with the requested replica count
+	// after indexing completes and waits until all replicas are ready.
+	PinReplicas int  `toml:"pin_replicas,omitempty"`
+	WarmCache   bool `toml:"warm_cache,omitempty"`
 	// WaitForCacheHitRatio, if set to a value > 0, configures the benchmark to
 	// poll with workload queries after setup until N consecutive queries from
 	// each workload report a cache hit ratio >= this threshold.
@@ -101,10 +104,20 @@ func (s *SetupDefinition) ensureDefaults() {
 
 // QueryWorkload defines a query workload.
 type QueryWorkload struct {
-	Datasource  datasource.Kind `toml:"datasource,omitempty"`
-	QPS         float64         `toml:"qps"`
-	Concurrency int             `toml:"concurrency,omitempty"`
-	MaxRetries  int             `toml:"max_retries,omitempty"`
+	Datasource datasource.Kind `toml:"datasource,omitempty"`
+	QPS        float64         `toml:"qps"`
+	// Unthrottled, if true, sends queries as fast as Concurrency workers allow
+	// without rate limiting (useful for max-QPS benchmarks like VectorDBBench).
+	Unthrottled bool `toml:"unthrottled,omitempty"`
+	Concurrency int  `toml:"concurrency,omitempty"`
+	MaxRetries  int  `toml:"max_retries,omitempty"`
+	// GroundTruth, if non-empty, loads paired (query vector, ground-truth
+	// neighbor IDs) samples from the datasource (e.g. "unfiltered", "1p", "99p")
+	// and reports recall@10 and recall@100.
+	GroundTruth string `toml:"ground_truth,omitempty"`
+	// SkipWarmup, if true, excludes this workload from wait_for_cache_hit_ratio
+	// polling (useful for disable_cache cold-read workloads).
+	SkipWarmup bool `toml:"skip_warmup,omitempty"`
 	// ActiveNamespacePct is the percentage of namespaces that will be queried.
 	// Defaults to 1.0 (i.e. all namespaces).
 	ActiveNamespacePct float64 `toml:"active_namespace_pct,omitempty"`
@@ -116,6 +129,8 @@ type QueryWorkload struct {
 	// QueryParetoAlpha is the alpha parameter for the Pareto distribution of
 	// queries.
 	QueryParetoAlpha float64 `toml:"query_pareto_alpha,omitempty"`
+
+	recallSource datasource.RecallSource `toml:"-"`
 }
 
 func (w *QueryWorkload) ensureDefaults() {
@@ -246,6 +261,13 @@ func (d *Definition) Init(ctx context.Context, cfg datasource.Config) error {
 	for name, workload := range d.Workloads.Query {
 		if err := initTemplates(workload.Datasource, &workload.QueryTemplate); err != nil {
 			return fmt.Errorf("parsing query workload %q template: %w", name, err)
+		}
+		if workload.GroundTruth != "" {
+			rs, ok := getDatasource(workload.Datasource).(datasource.RecallSource)
+			if !ok {
+				return fmt.Errorf("query workload %q sets ground_truth=%q, but datasource %q does not support ground truth", name, workload.GroundTruth, workload.Datasource)
+			}
+			workload.recallSource = rs
 		}
 	}
 	for name, workload := range d.Workloads.Upsert {
