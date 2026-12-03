@@ -25,10 +25,12 @@ func ParseDefinition(path string) (*Definition, error) {
 	var def Definition
 	// Default to waiting for indexing.
 	def.Setup.WaitForIndexing = true
-	if _, err := toml.DecodeFile(path, &def); err != nil {
+	md, err := toml.DecodeFile(path, &def)
+	if err != nil {
 		return nil, err
 	}
 	def.RawTOML = string(raw)
+	def.WorkloadOrder = workloadOrder(md)
 	def.ensureDefaults()
 	return &def, nil
 }
@@ -43,6 +45,14 @@ type Definition struct {
 	Description string          `toml:"description,omitempty"`
 	Setup       SetupDefinition `toml:"setup"`
 	Workloads   Workloads       `toml:"workload"`
+	// Sequential runs the workloads one after another, in the order in which
+	// they appear in the definition file, each for the full duration. By
+	// default, all workloads run in parallel for the duration.
+	Sequential bool `toml:"sequential,omitempty"`
+
+	// WorkloadOrder lists the workloads in the order in which they appear in
+	// the definition file.
+	WorkloadOrder []WorkloadRef `toml:"-"`
 
 	// RawTOML is the original TOML source text of the definition file.
 	RawTOML string `toml:"-"`
@@ -64,6 +74,41 @@ func (d *Definition) ensureDefaults() {
 type Workloads struct {
 	Query  map[string]*QueryWorkload  `toml:"query"`
 	Upsert map[string]*UpsertWorkload `toml:"upsert"`
+}
+
+// WorkloadKind is the kind of a workload: query or upsert.
+type WorkloadKind string
+
+const (
+	WorkloadKindQuery  WorkloadKind = "query"
+	WorkloadKindUpsert WorkloadKind = "upsert"
+)
+
+// WorkloadRef identifies a workload of a definition.
+type WorkloadRef struct {
+	Kind WorkloadKind
+	Name string
+}
+
+// workloadOrder returns the workloads of a definition in the order in which
+// they appear in the TOML file.
+func workloadOrder(md toml.MetaData) []WorkloadRef {
+	var refs []WorkloadRef
+	seen := make(map[WorkloadRef]bool)
+	for _, key := range md.Keys() {
+		if len(key) != 3 || key[0] != "workload" {
+			continue
+		}
+		ref := WorkloadRef{Kind: WorkloadKind(key[1]), Name: key[2]}
+		if ref.Kind != WorkloadKindQuery && ref.Kind != WorkloadKindUpsert {
+			continue
+		}
+		if !seen[ref] {
+			seen[ref] = true
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }
 
 // SetupDefinition defines the setup for the benchmark.

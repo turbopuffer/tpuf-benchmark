@@ -152,20 +152,15 @@ func Run(
 	}
 
 	logger.NextStage(output.StageBenchmark)
-	logger.Detailf("starting benchmark; will run for %s", def.Duration)
-	benchTask := logger.Task("benchmark", int(def.Duration.Seconds()))
-
-	// Shutdown the benchmark automatically after the specified duration.
-	var cancel context.CancelFunc
-	ctx, cancel = context.WithCancel(ctx)
-	defer cancel()
-	if def.Duration > 0 {
-		go func() {
-			<-time.After(def.Duration)
-			benchTask.Detailf("benchmark duration of %s has elapsed, shutting down", def.Duration)
-			cancel()
-		}()
+	totalDuration := def.Duration
+	if def.Sequential {
+		totalDuration *= time.Duration(len(def.WorkloadOrder))
+		logger.Detailf("starting benchmark; will run %d workload(s) sequentially for %s each",
+			len(def.WorkloadOrder), def.Duration)
+	} else {
+		logger.Detailf("starting benchmark; will run for %s", def.Duration)
 	}
+	benchTask := logger.Task("benchmark", int(totalDuration.Seconds()))
 
 	// Start up the reporter, i.e. to log the results of the benchmark
 	// to the console periodically and write output files.
@@ -180,77 +175,131 @@ func Run(
 		}
 	}()
 
-	var wg sync.WaitGroup
-	for queryWorkloadName, queryWorkload := range def.Workloads.Query {
-		// Generate query load.
-		queryLoad, err := generateQueryLoad(ctx, sizes, queryWorkload, benchTask)
-		if err != nil {
-			return fmt.Errorf("failed to generate query load: %w", err)
+	if def.Sequential {
+		for _, ref := range def.WorkloadOrder {
+			benchTask.Detailf("running %s workload %q for %s", ref.Kind, ref.Name, def.Duration)
+			reporter.StartWorkload(ref)
+			err := runWorkloads(ctx, def, []WorkloadRef{ref}, namespaces, sizes, reporter, benchTask, logger)
+			reporter.EndWorkload(ref)
+			if err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				break
+			}
 		}
-		for range queryWorkload.Concurrency {
-			wg.Go(func() {
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case idx := <-queryLoad:
-						ns, size := namespaces[idx], sizes[idx]
-						performance, clientTime, err := ns.Query(ctx, queryWorkload.MaxRetries, queryWorkload.QueryTemplate)
-						if err != nil {
-							if !errors.Is(err, context.Canceled) {
-								logger.Errorf("error querying namespace %s: %v", ns.ID(), err)
-							}
+	} else {
+		if err := runWorkloads(ctx, def, def.WorkloadOrder, namespaces, sizes, reporter, benchTask, logger); err != nil {
+			return err
+		}
+	}
+
+	logger.NextStage(output.StageDone)
+	return nil
+}
+
+// runWorkloads runs the given workloads in parallel for the definition's
+// duration, or until the context is canceled.
+func runWorkloads(
+	ctx context.Context,
+	def *Definition,
+	workloads []WorkloadRef,
+	namespaces []*Namespace,
+	sizes []int,
+	reporter *Reporter,
+	benchTask *output.TaskProgress,
+	logger *output.Logger,
+) error {
+	// On error, stop the workers that were already started before waiting.
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if def.Duration > 0 {
+		go func() {
+			select {
+			case <-ctx.Done():
+			case <-time.After(def.Duration):
+				benchTask.Detailf("benchmark duration of %s has elapsed, shutting down", def.Duration)
+				cancel()
+			}
+		}()
+	}
+
+	for _, ref := range workloads {
+		switch ref.Kind {
+		case WorkloadKindQuery:
+			queryWorkloadName, queryWorkload := ref.Name, def.Workloads.Query[ref.Name]
+			// Generate query load.
+			queryLoad, err := generateQueryLoad(ctx, sizes, queryWorkload, benchTask)
+			if err != nil {
+				return fmt.Errorf("failed to generate query load: %w", err)
+			}
+			for range queryWorkload.Concurrency {
+				wg.Go(func() {
+					for {
+						select {
+						case <-ctx.Done():
 							return
-						} else if performance != nil {
-							reporter.ReportQuery(
-								queryWorkloadName,
+						case idx := <-queryLoad:
+							ns, size := namespaces[idx], sizes[idx]
+							performance, clientTime, err := ns.Query(ctx, queryWorkload.MaxRetries, queryWorkload.QueryTemplate)
+							if err != nil {
+								if !errors.Is(err, context.Canceled) {
+									logger.Errorf("error querying namespace %s: %v", ns.ID(), err)
+								}
+								return
+							} else if performance != nil {
+								reporter.ReportQuery(
+									queryWorkloadName,
+									ns.ID(),
+									size,
+									clientTime,
+									performance,
+								)
+							}
+						}
+					}
+				})
+			}
+		case WorkloadKindUpsert:
+			upsertWorkloadName, upsertWorkload := ref.Name, def.Workloads.Upsert[ref.Name]
+			// Generate upsert load.
+			upsertLoad, err := generateUpsertLoad(ctx, len(namespaces), upsertWorkload, benchTask)
+			if err != nil {
+				return fmt.Errorf("failed to generate upsert load: %w", err)
+			}
+			for range upsertWorkload.Concurrency {
+				wg.Go(func() {
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case idx := <-upsertLoad:
+							ns := namespaces[idx.NamespaceIndex]
+							took, totalBytes, err := ns.Upsert(ctx, idx.NumDocs, upsertWorkload.DocumentTemplate, upsertWorkload.UpsertTemplate)
+							if err != nil {
+								if !errors.Is(err, context.Canceled) {
+									logger.Errorf("error upserting documents to namespace %s: %v", ns.ID(), err)
+								}
+								return
+							}
+							reporter.ReportUpsert(
+								upsertWorkloadName,
 								ns.ID(),
-								size,
-								clientTime,
-								performance,
+								idx.NumDocs,
+								totalBytes,
+								took,
 							)
 						}
 					}
-				}
-			})
-		}
-	}
-	for upsertWorkloadName, upsertWorkload := range def.Workloads.Upsert {
-		// Generate upsert load.
-		upsertLoad, err := generateUpsertLoad(ctx, len(namespaces), upsertWorkload, benchTask)
-		if err != nil {
-			return fmt.Errorf("failed to generate upsert load: %w", err)
-		}
-		for range upsertWorkload.Concurrency {
-			wg.Go(func() {
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case idx := <-upsertLoad:
-						ns := namespaces[idx.NamespaceIndex]
-						took, totalBytes, err := ns.Upsert(ctx, idx.NumDocs, upsertWorkload.DocumentTemplate, upsertWorkload.UpsertTemplate)
-						if err != nil {
-							if !errors.Is(err, context.Canceled) {
-								logger.Errorf("error upserting documents to namespace %s: %v", ns.ID(), err)
-							}
-							return
-						}
-						reporter.ReportUpsert(
-							upsertWorkloadName,
-							ns.ID(),
-							idx.NumDocs,
-							totalBytes,
-							took,
-						)
-					}
-				}
-			})
+				})
+			}
+		default:
+			return fmt.Errorf("unknown workload kind %q", ref.Kind)
 		}
 	}
 	wg.Wait()
-
-	logger.NextStage(output.StageDone)
 	return nil
 }
 
@@ -486,7 +535,12 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 				close(queries)
 				return
 			case <-tkr.C:
-				queries <- indexes[queryDistribution.NextIndex()]
+				select {
+				case <-ctx.Done():
+					close(queries)
+					return
+				case queries <- indexes[queryDistribution.NextIndex()]:
+				}
 			}
 		}
 	}()
@@ -540,9 +594,14 @@ func generateUpsertLoad(ctx context.Context, n int, upsertWorkload *UpsertWorklo
 			case <-tkr.C:
 				pendingUpserts += int(upsertWorkload.WPS)
 				for pendingUpserts > upsertSize {
-					upserts <- UpsertLoad{
+					select {
+					case <-ctx.Done():
+						close(upserts)
+						return
+					case upserts <- UpsertLoad{
 						NamespaceIndex: indexes[nextTarget],
 						NumDocs:        upsertSize,
+					}:
 					}
 					pendingUpserts -= upsertSize
 					nextTarget = (nextTarget + 1) % len(indexes)

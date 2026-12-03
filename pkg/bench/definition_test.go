@@ -2,7 +2,9 @@ package bench
 
 import (
 	"io/fs"
+	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/pingcap/errors"
@@ -33,5 +35,54 @@ func TestDefinition(t *testing.T) {
 	// even if we didn't look in the right place.
 	if count == 0 {
 		t.Fatal("no definitions found; is the relative path still correct?")
+	}
+}
+
+func TestSequentialWorkloadOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "def.toml")
+	src := `
+name = "sequential"
+sequential = true
+
+[workload.query.zeta]
+template = "{}"
+
+[workload.upsert.alpha]
+document_template = "{}"
+upsert_template = "{}"
+
+[workload.query.beta]
+template = "{}"
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	def, err := ParseDefinition(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !def.Sequential {
+		t.Fatal("expected sequential to be set")
+	}
+	want := []WorkloadRef{
+		{Kind: WorkloadKindQuery, Name: "zeta"},
+		{Kind: WorkloadKindUpsert, Name: "alpha"},
+		{Kind: WorkloadKindQuery, Name: "beta"},
+	}
+	if !slices.Equal(def.WorkloadOrder, want) {
+		t.Fatalf("got workload order %v, want %v", def.WorkloadOrder, want)
+	}
+}
+
+func TestParallelByDefault(t *testing.T) {
+	def, err := ParseDefinition("../../benchmarks/vector-knn-1m-hot.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Sequential {
+		t.Fatal("expected workloads to run in parallel by default")
+	}
+	if len(def.WorkloadOrder) != len(def.Workloads.Query)+len(def.Workloads.Upsert) {
+		t.Fatalf("workload order %v doesn't cover all workloads", def.WorkloadOrder)
 	}
 }
