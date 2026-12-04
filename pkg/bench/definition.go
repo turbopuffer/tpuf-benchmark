@@ -28,6 +28,9 @@ func ParseDefinition(path string) (*Definition, error) {
 	if _, err := toml.DecodeFile(path, &def); err != nil {
 		return nil, err
 	}
+	if err := def.validateQueryIterations(); err != nil {
+		return nil, err
+	}
 	def.RawTOML = string(raw)
 	def.ensureDefaults()
 	return &def, nil
@@ -35,10 +38,12 @@ func ParseDefinition(path string) (*Definition, error) {
 
 // Definition defines a benchmark, including the workload and configuration.
 type Definition struct {
-	Name        string        `toml:"name"`
-	Duration    time.Duration `toml:"duration,omitempty"`
-	QueryWarmup time.Duration `toml:"query_warmup,omitempty"`
-	Namespaces  int           `toml:"namespaces"`
+	Name                  string        `toml:"name"`
+	Duration              time.Duration `toml:"duration,omitempty"`
+	QueryWarmup           time.Duration `toml:"query_warmup,omitempty"`
+	QueryWarmupIterations int           `toml:"query_warmup_iterations,omitempty"`
+	QueryIterations       int           `toml:"query_iterations,omitempty"`
+	Namespaces            int           `toml:"namespaces"`
 	// Nightly indicates the benchmark should run as part of the nightly suite.
 	Nightly     bool            `toml:"nightly,omitempty"`
 	Description string          `toml:"description,omitempty"`
@@ -51,7 +56,9 @@ type Definition struct {
 
 func (d *Definition) ensureDefaults() {
 	d.Namespaces = defaultValue(d.Namespaces, 1)
-	d.Duration = defaultValue(d.Duration, time.Minute*10)
+	if d.QueryIterations == 0 {
+		d.Duration = defaultValue(d.Duration, time.Minute*10)
+	}
 	d.Setup.ensureDefaults()
 	for _, w := range d.Workloads.Query {
 		w.ensureDefaults()
@@ -59,6 +66,24 @@ func (d *Definition) ensureDefaults() {
 	for _, w := range d.Workloads.Upsert {
 		w.ensureDefaults()
 	}
+}
+
+func (d *Definition) validateQueryIterations() error {
+	if d.QueryIterations < 0 || d.QueryWarmupIterations < 0 || (d.QueryIterations == 0 && d.QueryWarmupIterations != 0) {
+		return fmt.Errorf("query_iterations must be positive to use iteration-based warmup")
+	}
+	if d.QueryIterations == 0 {
+		return nil
+	}
+	if d.Duration != 0 || d.QueryWarmup != 0 || len(d.Workloads.Upsert) != 0 || len(d.Workloads.Query) == 0 {
+		return fmt.Errorf("query_iterations requires query-only workloads without duration or query_warmup")
+	}
+	for name, workload := range d.Workloads.Query {
+		if !workload.Unthrottled || workload.GroundTruth != "" {
+			return fmt.Errorf("query_iterations requires unthrottled queries without ground truth: %s", name)
+		}
+	}
+	return nil
 }
 
 // Workloads matches TOML [workload.query.<name>] nested tables.

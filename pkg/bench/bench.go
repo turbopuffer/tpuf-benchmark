@@ -77,6 +77,9 @@ func Run(
 	cfg RuntimeConfig,
 	logger *output.Logger,
 ) error {
+	if def.QueryIterations > 0 && cfg.Duration != 0 {
+		return errors.New("--duration cannot be used with query_iterations")
+	}
 	// Validate the output directory before doing any long-running work.
 	if cfg.OutputDir != "" {
 		if _, err := os.Stat(cfg.OutputDir); err == nil {
@@ -180,7 +183,21 @@ func Run(
 		}
 	}
 
-	if def.QueryWarmup > 0 && len(def.Workloads.Query) > 0 {
+	if def.QueryWarmupIterations > 0 {
+		logger.NextStage(output.StageWarmingCache)
+		task := logger.Task("query warmup", 0)
+		err := runQueryIterations(ctx, def.QueryWarmupIterations, sizes, def.Workloads.Query, task, true,
+			func(ctx context.Context, idx int, _ string, workload *QueryWorkload) error {
+				perf, _, err := namespaces[idx].Query(ctx, workload.MaxRetries, workload.QueryTemplate)
+				if err == nil && perf == nil {
+					return fmt.Errorf("query namespace %s was not found", namespaces[idx].ID())
+				}
+				return err
+			})
+		if err != nil {
+			return fmt.Errorf("query warmup: %w", err)
+		}
+	} else if def.QueryWarmup > 0 && len(def.Workloads.Query) > 0 {
 		logger.NextStage(output.StageWarmingCache)
 		task := logger.Task("query warmup", int(def.QueryWarmup.Seconds()))
 		err := warmupQueries(ctx, def.QueryWarmup, sizes, def.Workloads.Query, task,
@@ -198,7 +215,11 @@ func Run(
 	}
 
 	logger.NextStage(output.StageBenchmark)
-	logger.Detailf("starting benchmark; will run for %s", def.Duration)
+	if def.QueryIterations > 0 {
+		logger.Detailf("starting benchmark; will run %d iterations per query client", def.QueryIterations)
+	} else {
+		logger.Detailf("starting benchmark; will run for %s", def.Duration)
+	}
 	benchTask := logger.Task("benchmark", int(def.Duration.Seconds()))
 
 	// Shutdown the benchmark automatically after the specified duration.
@@ -225,6 +246,28 @@ func Run(
 			logger.Errorf("failed to stop reporter: %v", err)
 		}
 	}()
+
+	if def.QueryIterations > 0 {
+		start := time.Now()
+		err := runQueryIterations(ctx, def.QueryIterations, sizes, def.Workloads.Query, benchTask, false,
+			func(ctx context.Context, idx int, name string, workload *QueryWorkload) error {
+				ns := namespaces[idx]
+				perf, elapsed, err := ns.Query(ctx, workload.MaxRetries, workload.QueryTemplate)
+				if err != nil {
+					return err
+				}
+				if perf == nil {
+					return fmt.Errorf("query namespace %s was not found", ns.ID())
+				}
+				return reporter.ReportQuery(name, ns.ID(), sizes[idx], elapsed, perf)
+			})
+		if err != nil {
+			return fmt.Errorf("measuring queries: %w", err)
+		}
+		logger.Detailf("query measurement completed in %s", time.Since(start))
+		logger.NextStage(output.StageDone)
+		return nil
+	}
 
 	var wg sync.WaitGroup
 	for queryWorkloadName, queryWorkload := range def.Workloads.Query {
@@ -368,6 +411,53 @@ func warmupQueries(
 						}
 					}
 				}
+			})
+		}
+	}
+	return group.Wait()
+}
+
+func runQueryIterations(
+	ctx context.Context,
+	iterations int,
+	sizes []int,
+	workloads map[string]*QueryWorkload,
+	task *output.TaskProgress,
+	warmup bool,
+	query func(context.Context, int, string, *QueryWorkload) error,
+) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	group, queryCtx := errgroup.WithContext(ctx)
+	for name, workload := range workloads {
+		if warmup && workload.SkipWarmup {
+			continue
+		}
+		load, err := generateQueryLoad(queryCtx, sizes, workload, task)
+		if err != nil {
+			cancel()
+			_ = group.Wait()
+			return err
+		}
+		for range workload.Concurrency {
+			group.Go(func() error {
+				for range iterations {
+					select {
+					case <-queryCtx.Done():
+						return queryCtx.Err()
+					case idx, ok := <-load:
+						if !ok {
+							if err := queryCtx.Err(); err != nil {
+								return err
+							}
+							return fmt.Errorf("%s has no queryable namespaces", name)
+						}
+						if err := query(queryCtx, idx, name, workload); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
 			})
 		}
 	}

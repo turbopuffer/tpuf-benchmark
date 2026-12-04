@@ -1,0 +1,33 @@
+name = "rally_msmarco_passage_bm25"
+namespaces = 1
+query_warmup_iterations = 100
+query_iterations = 1000
+description = "Rally MSMARCO Passage Ranking BM25 (Max WAND enabled comparator). Omits sparse features unused by BM25 and excludes the full Elasticsearch source payload."
+
+[setup]
+datasource = "RallyMSMARCOPassage"
+document_count = 8_841_823
+wait_for_indexing = true
+pin_replicas = 1
+document_template = '{{ rally_passage_document }}'
+upsert_template = '''
+{
+    "upsert_rows": [{{ .UpsertBatchPlaceholder }}],
+    "disable_backpressure": true,
+    "schema": {
+        "text": {"type": "string", "filterable": false, "full_text_search": {"stemming": false, "remove_stopwords": false}}
+    }
+}
+'''
+
+[workload.query.bm25]
+datasource = "RallyMSMARCOPassage"
+unthrottled = true
+concurrency = 1
+template = '''
+{
+    "top_k": 10,
+    "rank_by": ["text", "BM25", {{ json (rally_passage_query) }}],
+    "include_attributes": []
+}
+'''
