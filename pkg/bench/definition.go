@@ -101,6 +101,7 @@ type SetupDefinition struct {
 	DocumentCount    int             `toml:"document_count"`
 	DocumentTemplate Template        `toml:"document_template"`
 	UpsertTemplate   Template        `toml:"upsert_template"`
+	UpsertBatchBytes int             `toml:"upsert_batch_bytes,omitempty"`
 	WaitForIndexing  bool            `toml:"wait_for_indexing,omitempty"`
 	// PinReplicas, if > 0, pins each namespace with the requested replica count
 	// after indexing completes and waits until all replicas are ready.

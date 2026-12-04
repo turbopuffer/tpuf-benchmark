@@ -255,6 +255,7 @@ func StartReporter(def *Definition, outputDir string, logger *output.Logger) (*R
 		r.queriesCSV, err = createCSV(out, "queries.csv", []string{
 			"workload", "namespace", "size", "cache_temperature",
 			"client_duration_ms", "server_duration_ms", "exhaustive_count",
+			"query_execution_ms", "cache_hit_ratio",
 		})
 		if err != nil {
 			return nil, err
@@ -377,6 +378,8 @@ func (r *Reporter) ReportQueryWithRecall(
 			strconv.FormatInt(clientDuration.Milliseconds(), 10),
 			strconv.FormatInt(performance.ServerTotalMs, 10),
 			strconv.FormatInt(performance.ExhaustiveSearchCount, 10),
+			strconv.FormatInt(performance.QueryExecutionMs, 10),
+			strconv.FormatFloat(performance.CacheHitRatio, 'f', -1, 64),
 		}); err != nil {
 			return fmt.Errorf("failed to write query to queries.csv: %w", err)
 		}

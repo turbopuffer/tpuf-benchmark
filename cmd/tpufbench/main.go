@@ -49,7 +49,7 @@ func main() {
 		flags.IntVar(&cfg.NamespaceSetupConcurrencyMax, "namespace-setup-concurrency-max", 64,
 			"maximum number of concurrent requests when upserting documetnts to setup namespaces (across all namespaces)")
 		flags.StringVar(&cfg.IfNonempty, "if-nonempty", "abort",
-			"behavior when namespaces already contain data: 'clear' to delete existing data, 'skip-upsert' to use as-is, 'abort' to stop with an error")
+			"behavior when namespaces already contain data: 'clear' to delete existing data, 'upsert' to replay writes without clearing, 'skip-upsert' to use as-is, 'abort' to stop with an error")
 		flags.StringVar(&cfg.OutputDir, "output-dir", "",
 			"directory to write benchmark results to. if empty, creates a new directory in results/")
 		flags.BoolVar(&cfg.WarmCache, "warm-cache", false,

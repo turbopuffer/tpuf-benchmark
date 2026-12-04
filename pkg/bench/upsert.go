@@ -8,7 +8,6 @@ import (
 	"math"
 	"runtime"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"text/template"
 
@@ -118,6 +117,7 @@ func setupNamespaces(
 			}
 		case "skip-upsert":
 			return namespaces, existingSizes, nil
+		case "upsert":
 		case "abort":
 			return nil, nil, fmt.Errorf(
 				"namespaces are non-empty (%d existing documents); aborting due to --if-nonempty=abort",
@@ -132,6 +132,7 @@ func setupNamespaces(
 	if err := upsertDocumentsToNamespaces(
 		ctx, def.Setup.DocumentTemplate, def.Setup.UpsertTemplate, namespaces, sizes,
 		cfg.NamespaceSetupConcurrency, cfg.NamespaceSetupConcurrencyMax,
+		def.Setup.UpsertBatchBytes,
 		def.Setup.NamespaceSizeDistribution != "rally-random-vector",
 		logger,
 	); err != nil {
@@ -157,6 +158,7 @@ func upsertDocumentsToNamespaces(
 	namespaces []*Namespace,
 	sizes []int,
 	setupConcurrency, setupConcurrencyMax int,
+	batchBytes int,
 	reuseDocuments bool,
 	logger *output.Logger,
 ) error {
@@ -176,10 +178,17 @@ func upsertDocumentsToNamespaces(
 	for _, size := range sizes {
 		totalUpserts += uint64(size)
 	}
+	if totalUpserts == 0 {
+		return nil
+	}
+	if batchBytes < 0 {
+		return errors.New("upsert_batch_bytes must be nonnegative")
+	} else if batchBytes == 0 {
+		batchBytes = 128 << 20
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	prerenderedBuffers := prerenderTemplateBuffers(ctx, docTmpl.Template, runtime.GOMAXPROCS(0), totalUpserts)
 	concurrentRequests := min(max(1, setupConcurrency*len(namespaces)), setupConcurrencyMax)
 	task := logger.Task("upserting documents", int(totalUpserts))
 	logger.Detailf("upserting documents with %d concurrent batches\n", concurrentRequests)
@@ -199,6 +208,11 @@ func upsertDocumentsToNamespaces(
 
 	eg, egCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(concurrentRequests)
+	prerenderedBuffers, waitForRender := prerenderTemplateBuffers(egCtx, docTmpl.Template, runtime.GOMAXPROCS(0), totalUpserts, batchBytes)
+	defer func() {
+		cancel()
+		_ = waitForRender()
+	}()
 
 upsertLoop:
 	for {
@@ -208,6 +222,17 @@ upsertLoop:
 			break upsertLoop
 		case buf, ok := <-prerenderedBuffers:
 			if !ok {
+				if renderErr := waitForRender(); renderErr != nil && egCtx.Err() == nil {
+					cancel()
+					_ = eg.Wait()
+					return renderErr
+				}
+				if writeErr := eg.Wait(); writeErr != nil {
+					return writeErr
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				return errors.New("document generation ended before all namespace writes were scheduled")
 			}
 			pb = buf
@@ -221,7 +246,10 @@ upsertLoop:
 			break
 		}
 	}
-	return eg.Wait()
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // prerenderedBuffer is a buffer of prerendered, comma-separated documents.
@@ -282,9 +310,8 @@ func writeAcrossNamespaces(
 }
 
 // prerenderTemplateBuffers launches goroutines to prerender the provided
-// template into batches of up to 128 MiB of documents. It returns a channel of
-// prerendered buffers. The concurrency parameter controls the number of worker
-// goroutines to launch.
+// template into batches of documents, returning the batches and a function
+// that waits for the rendering result.
 //
 // When [maxDocs] documents have been pre-rendered, rendering stops, the
 // goroutines exit, and the channel is closed. If the context is cancelled, the
@@ -294,15 +321,17 @@ func prerenderTemplateBuffers(
 	tmpl *template.Template,
 	concurrency int,
 	maxDocs uint64,
-) <-chan prerenderedBuffer {
-	const maxBytesPer = 128 << 20 // 128 MiB
+	maxBytesPer int,
+) (<-chan prerenderedBuffer, func() error) {
+	group, renderCtx := errgroup.WithContext(ctx)
 	var (
-		wg    sync.WaitGroup
 		count atomic.Uint64
 		ch    = make(chan prerenderedBuffer)
+		done  = make(chan struct{})
+		err   error
 	)
 	for range concurrency {
-		wg.Go(func() {
+		group.Go(func() error {
 			var buf bytes.Buffer
 			var offsets []int
 			buf.Grow(maxBytesPer)
@@ -318,33 +347,38 @@ func prerenderTemplateBuffers(
 			}
 
 			for count.Add(1) <= maxDocs {
+				if err := renderCtx.Err(); err != nil {
+					return err
+				}
 				if buf.Len() > 0 {
 					buf.WriteByte(',')
 				}
 				offsets = append(offsets, buf.Len())
 				if err := tmpl.Execute(&buf, nil); err != nil {
-					panic(fmt.Errorf("failed to execute template: %w", err))
+					return fmt.Errorf("rendering setup document: %w", err)
 				}
 				if buf.Len() > maxBytesPer {
 					select {
 					case ch <- flushBuf():
-					case <-ctx.Done():
-						return
+					case <-renderCtx.Done():
+						return renderCtx.Err()
 					}
 				}
 			}
 			if buf.Len() > 0 {
 				select {
 				case ch <- flushBuf():
-				case <-ctx.Done():
-					return
+				case <-renderCtx.Done():
+					return renderCtx.Err()
 				}
 			}
+			return nil
 		})
 	}
 	go func() {
-		wg.Wait()
+		err = group.Wait()
+		close(done)
 		close(ch)
 	}()
-	return ch
+	return ch, func() error { <-done; return err }
 }

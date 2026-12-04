@@ -7,6 +7,7 @@ description = "Rally MSMARCO Passage Ranking BM25 (Max WAND enabled comparator).
 [setup]
 datasource = "RallyMSMARCOPassage"
 document_count = 8_841_823
+upsert_batch_bytes = 16_777_216
 wait_for_indexing = true
 pin_replicas = 1
 document_template = '{{ rally_passage_document }}'
