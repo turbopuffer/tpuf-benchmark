@@ -45,6 +45,7 @@ const (
 	DatasourceVDBBenchLAION100M         Kind = "VDBBenchLAION100M"
 	DatasourceRallyWikipedia            Kind = "RallyWikipedia"
 	DatasourceRallyMSMARCOPassage       Kind = "RallyMSMARCOPassage"
+	DatasourceRallyMSMARCOV2Vector      Kind = "RallyMSMARCOV2Vector"
 )
 
 // Valid returns true if the value is a known datasource ID.
@@ -59,7 +60,8 @@ func (v Kind) Valid() bool {
 		DatasourceVDBBenchCohere10M,
 		DatasourceVDBBenchLAION100M,
 		DatasourceRallyWikipedia,
-		DatasourceRallyMSMARCOPassage:
+		DatasourceRallyMSMARCOPassage,
+		DatasourceRallyMSMARCOV2Vector:
 		return true
 	default:
 		return false
@@ -72,7 +74,7 @@ func (v *Kind) UnmarshalText(text []byte) error {
 	s := Kind(strings.TrimSpace(string(text)))
 	if !s.Valid() {
 		return fmt.Errorf(
-			"data source must be one of %q, %q, %q, %q, %q, %q, %q, %q, %q, or %q",
+			"data source must be one of %q, %q, %q, %q, %q, %q, %q, %q, %q, %q, or %q",
 			DatasourceRandom,
 			DatasourceCohereWikipediaEmbeddings,
 			DatasourceCohereMSMarco,
@@ -83,6 +85,7 @@ func (v *Kind) UnmarshalText(text []byte) error {
 			DatasourceVDBBenchLAION100M,
 			DatasourceRallyWikipedia,
 			DatasourceRallyMSMARCOPassage,
+			DatasourceRallyMSMARCOV2Vector,
 		)
 	}
 	*v = s
@@ -126,6 +129,8 @@ func Make(ctx context.Context, src Kind, cfg Config) Source {
 		return &rallyWikipedia{dd: newDownloader(cfg)}
 	case DatasourceRallyMSMARCOPassage:
 		return &rallyMSMARCOPassage{dd: newDownloader(cfg)}
+	case DatasourceRallyMSMARCOV2Vector:
+		return &rallyMSMARCOV2Vector{dd: newDownloader(cfg), seed: cfg.Seed}
 	default:
 		panic(fmt.Errorf("unknown datasource %q", src))
 	}

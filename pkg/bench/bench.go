@@ -81,6 +81,9 @@ func Run(
 		return errors.New("--duration cannot be used with query_iterations")
 	}
 	for name, workload := range def.Workloads.Query {
+		if def.QueryIterations > 0 && workload.GroundTruth != "" && (len(def.Workloads.Query) != 1 || def.Namespaces != 1) {
+			return errors.New("iteration-based ground truth requires one selected workload and one namespace")
+		}
 		if len(workload.NamespaceRange) != 0 {
 			if def.QueryIterations == 0 || len(def.Workloads.Query) != 1 {
 				return errors.New("namespace_range requires query_iterations and one selected workload; use --queries to select a tier")
@@ -225,8 +228,13 @@ func Run(
 	}
 
 	logger.NextStage(output.StageBenchmark)
-	if def.QueryIterations > 0 {
-		logger.Detailf("starting benchmark; will run %d iterations per query client", def.QueryIterations)
+	iterations := def.QueryIterations
+	var recallIndex int
+	if iterations > 0 {
+		for _, samples := range groundTruthSamples {
+			iterations = len(samples)
+		}
+		logger.Detailf("starting benchmark; will run %d iterations per query client", iterations)
 	} else {
 		logger.Detailf("starting benchmark; will run for %s", def.Duration)
 	}
@@ -259,9 +267,22 @@ func Run(
 
 	if def.QueryIterations > 0 {
 		start := time.Now()
-		err := runQueryIterations(ctx, def.QueryIterations, sizes, def.Workloads.Query, benchTask, false,
+		err := runQueryIterations(ctx, iterations, sizes, def.Workloads.Query, benchTask, false,
 			func(ctx context.Context, idx int, name string, workload *QueryWorkload) error {
 				ns := namespaces[idx]
+				if samples := groundTruthSamples[name]; len(samples) != 0 {
+					sample := samples[recallIndex]
+					recallIndex++
+					perf, ids, elapsed, err := ns.QueryWithData(ctx, workload.MaxRetries, workload.QueryTemplate, sample, true)
+					if err != nil {
+						return err
+					}
+					if perf == nil {
+						return fmt.Errorf("query namespace %s was not found", ns.ID())
+					}
+					return reporter.ReportQueryWithRecall(name, ns.ID(), sizes[idx], elapsed, perf,
+						ComputeRecall(ids, sample.Neighbors, 10), ComputeRecall(ids, sample.Neighbors, 100), true)
+				}
 				perf, elapsed, err := ns.Query(ctx, workload.MaxRetries, workload.QueryTemplate)
 				if err != nil {
 					return err

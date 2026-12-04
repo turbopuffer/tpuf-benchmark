@@ -1,0 +1,34 @@
+name = "rally_msmarco_v2_vector"
+namespaces = 1
+query_warmup_iterations = 10_000
+query_iterations = 10_000
+description = "Rally MSMARCO v2 10M normalized Cohere vectors with the track's query file. Select one workload via --queries. The recall task evaluates all 76 exact-neighbor samples once."
+
+[setup]
+datasource = "RallyMSMARCOV2Vector"
+document_count = 10_000_000
+upsert_batch_bytes = 16_777_216
+wait_for_indexing = true
+pin_replicas = 1
+document_template = '{{ rally_v2_document }}'
+upsert_template = '{"upsert_rows":[{{.UpsertBatchPlaceholder}}],"distance_metric":"cosine_distance","disable_backpressure":true}'
+
+[workload.query.single-client]
+datasource = "RallyMSMARCOV2Vector"
+unthrottled = true
+concurrency = 1
+template = '{"top_k":10,"rank_by":["vector","ANN",{{rally_v2_query}}],"include_attributes":[]}'
+
+[workload.query.multiple-clients]
+datasource = "RallyMSMARCOV2Vector"
+unthrottled = true
+concurrency = 8
+template = '{"top_k":10,"rank_by":["vector","ANN",{{rally_v2_query}}],"include_attributes":[]}'
+
+[workload.query.recall]
+datasource = "RallyMSMARCOV2Vector"
+unthrottled = true
+concurrency = 1
+skip_warmup = true
+ground_truth = "10m"
+template = '{"top_k":10,"rank_by":["vector","ANN",{{.Vector}}],"include_attributes":[]}'

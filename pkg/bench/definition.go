@@ -79,8 +79,11 @@ func (d *Definition) validateQueryIterations() error {
 		return fmt.Errorf("query_iterations requires query-only workloads without duration or query_warmup")
 	}
 	for name, workload := range d.Workloads.Query {
-		if !workload.Unthrottled || workload.GroundTruth != "" {
-			return fmt.Errorf("query_iterations requires unthrottled queries without ground truth: %s", name)
+		if !workload.Unthrottled {
+			return fmt.Errorf("query_iterations requires unthrottled queries: %s", name)
+		}
+		if workload.GroundTruth != "" && (!workload.SkipWarmup || workload.Concurrency != 1) {
+			return fmt.Errorf("iteration-based ground truth requires concurrency=1 and skip_warmup=true: %s", name)
 		}
 	}
 	return nil
