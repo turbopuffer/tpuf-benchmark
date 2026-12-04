@@ -25,7 +25,13 @@ func (d *randomDatasource) FuncMap(ctx context.Context) template.FuncMap {
 	ps := &prngState{dims: d.cfg.VectorDimensions}
 	ps.ids.perm = crrand.MakePerm64(d.cfg.Seed)
 	ps.mu.prng = rand.New(rand.NewPCG(d.cfg.Seed, 0))
-	return ps.FuncMap()
+	queryVectors := &prngState{dims: d.cfg.VectorDimensions}
+	queryVectors.mu.prng = rand.New(rand.NewPCG(d.cfg.Seed, 1))
+	funcs := ps.FuncMap()
+	funcs["query_vector"] = func(dims int) string {
+		return vectorToString(queryVectors.nextVector(), dims)
+	}
+	return funcs
 }
 
 type prngState struct {

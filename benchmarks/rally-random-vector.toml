@@ -17,16 +17,16 @@ upsert_template = '{"upsert_rows":[{{.UpsertBatchPlaceholder}}],"distance_metric
 namespace_range = [0, 100]
 unthrottled = true
 concurrency = 8
-template = '{"top_k":10,"rank_by":["vector","ANN",{{vector 1024}}],"include_attributes":[]}'
+template = '{"top_k":10,"rank_by":["vector","ANN",{{query_vector 1024}}],"include_attributes":[]}'
 
 [workload.query.medium-partition-search]
 namespace_range = [100, 120]
 unthrottled = true
 concurrency = 8
-template = '{"top_k":10,"rank_by":["vector","ANN",{{vector 1024}}],"include_attributes":[]}'
+template = '{"top_k":10,"rank_by":["vector","ANN",{{query_vector 1024}}],"include_attributes":[]}'
 
 [workload.query.large-partition-search]
 namespace_range = [120, 125]
 unthrottled = true
 concurrency = 8
-template = '{"top_k":10,"rank_by":["vector","ANN",{{vector 1024}}],"include_attributes":[]}'
+template = '{"top_k":10,"rank_by":["vector","ANN",{{query_vector 1024}}],"include_attributes":[]}'
