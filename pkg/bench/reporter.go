@@ -197,6 +197,11 @@ type Reporter struct {
 	ingestIndexedDuration time.Duration // zero if wait_for_indexing is false
 	waitedForIndexing     bool
 
+	// Time span over which each workload ran. Only populated when workloads
+	// run sequentially, so that throughput is computed over the time each
+	// workload actually ran rather than over the whole benchmark.
+	workloadSpans map[WorkloadRef]*workloadSpan
+
 	// Prometheus histogram metrics for latency tracking.
 	promQueryHist  *prometheus.HistogramVec
 	promUpsertHist *prometheus.HistogramVec
@@ -231,6 +236,7 @@ func StartReporter(def *Definition, outputDir string, logger *output.Logger) (*R
 		logger:        logger,
 		queryMetrics:  make(map[string]*queryWorkloadMetrics),
 		upsertMetrics: make(map[string]*upsertWorkloadMetrics),
+		workloadSpans: make(map[WorkloadRef]*workloadSpan),
 		promQueryHist: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "tpufbench_query_duration_ms",
 			Help:    "Client-observed query latency in milliseconds.",
@@ -370,6 +376,43 @@ func (r *Reporter) ReportUpsert(
 	return nil
 }
 
+// workloadSpan is the time span over which a workload ran. end is zero while
+// the workload is still running.
+type workloadSpan struct {
+	start, end time.Time
+}
+
+// StartWorkload records that the given workload starts running.
+func (r *Reporter) StartWorkload(ref WorkloadRef) {
+	r.Lock()
+	defer r.Unlock()
+	r.workloadSpans[ref] = &workloadSpan{start: time.Now()}
+}
+
+// EndWorkload records that the given workload stopped running.
+func (r *Reporter) EndWorkload(ref WorkloadRef) {
+	r.Lock()
+	defer r.Unlock()
+	if span, ok := r.workloadSpans[ref]; ok {
+		span.end = time.Now()
+	}
+}
+
+// cumulativeDuration returns the duration over which to compute the
+// cumulative throughput of the given workload: the time it ran if known, the
+// given benchmark duration otherwise. Must be called with the lock held.
+func (r *Reporter) cumulativeDuration(ref WorkloadRef, dur time.Duration) time.Duration {
+	span, ok := r.workloadSpans[ref]
+	if !ok {
+		return dur
+	}
+	end := span.end
+	if end.IsZero() {
+		end = time.Now()
+	}
+	return end.Sub(span.start)
+}
+
 // SetIngestResult records the results of the data ingestion (setup) phase.
 func (r *Reporter) SetIngestResult(bytes int64, ingestDuration, indexedDuration time.Duration, waitedForIndexing bool) {
 	r.Lock()
@@ -431,6 +474,10 @@ func (r *Reporter) buildReportData(allPeriods bool, dur time.Duration) benchmark
 	}
 
 	for workload, qm := range r.queryMetrics {
+		dur := dur
+		if allPeriods {
+			dur = r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindQuery, Name: workload}, dur)
+		}
 		var entries []queryReportEntry
 		combined := tdigest.MakeBuilder(tdigestDelta)
 		var combinedCount int64
@@ -474,6 +521,7 @@ func (r *Reporter) buildReportData(allPeriods bool, dur time.Duration) benchmark
 
 	for workload, um := range r.upsertMetrics {
 		if allPeriods {
+			dur := r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindUpsert, Name: workload}, dur)
 			if um.latencies.cumulativeCount > 0 {
 				data.upsertReports[workload] = &upsertReportEntry{
 					numRequests:  um.latencies.cumulativeCount,
@@ -610,6 +658,7 @@ func (r *Reporter) generateJSONReport(dur time.Duration) map[string]any {
 		"namespaces":    r.definition.Namespaces,
 		"duration":      r.definition.Duration.String(),
 		"duration_secs": int64(r.definition.Duration.Seconds()),
+		"sequential":    r.definition.Sequential,
 		"definition":    r.definition.RawTOML,
 	}
 
@@ -630,6 +679,7 @@ func (r *Reporter) generateJSONReport(dur time.Duration) map[string]any {
 		queriesMap := make(map[string]any)
 		for _, workload := range sortedKeys(r.queryMetrics) {
 			qm := r.queryMetrics[workload]
+			dur := r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindQuery, Name: workload}, dur)
 			workloadMap := make(map[string]any)
 			combined := newMetricsReporter()
 			for _, temp := range AllCacheTemperatures() {
@@ -655,6 +705,7 @@ func (r *Reporter) generateJSONReport(dur time.Duration) map[string]any {
 		upsertsMap := make(map[string]any)
 		for _, workload := range sortedKeys(r.upsertMetrics) {
 			um := r.upsertMetrics[workload]
+			dur := r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindUpsert, Name: workload}, dur)
 			if um.latencies.cumulativeCount == 0 {
 				continue
 			}
