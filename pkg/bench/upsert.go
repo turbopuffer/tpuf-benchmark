@@ -55,6 +55,11 @@ func setupNamespaces(
 	// Generate sizes for each namespace
 	sizes := make([]int, def.Namespaces)
 	switch def.Setup.NamespaceSizeDistribution {
+	case "rally-random-vector":
+		if def.Namespaces != rallyVectorNamespaceCount {
+			return nil, nil, fmt.Errorf("rally-random-vector requires %d namespaces", rallyVectorNamespaceCount)
+		}
+		sizes = rallyVectorNamespaceSizes(def.Setup.DocumentCount)
 	case "uniform":
 		logger.Detailf("using uniform size distribution for namespaces")
 		eachSize := int64(def.Setup.DocumentCount) / int64(def.Namespaces)
@@ -127,6 +132,7 @@ func setupNamespaces(
 	if err := upsertDocumentsToNamespaces(
 		ctx, def.Setup.DocumentTemplate, def.Setup.UpsertTemplate, namespaces, sizes,
 		cfg.NamespaceSetupConcurrency, cfg.NamespaceSetupConcurrencyMax,
+		def.Setup.NamespaceSizeDistribution != "rally-random-vector",
 		logger,
 	); err != nil {
 		return nil, nil, fmt.Errorf("upserting documents to namespaces: %w", err)
@@ -151,13 +157,14 @@ func upsertDocumentsToNamespaces(
 	namespaces []*Namespace,
 	sizes []int,
 	setupConcurrency, setupConcurrencyMax int,
+	reuseDocuments bool,
 	logger *output.Logger,
 ) error {
 	logger.NextStage(output.StageUpserting)
 	logger.Detailf("upserting documents to namespaces: %d namespaces, %d sizes", len(namespaces), len(sizes))
 	if len(namespaces) != len(sizes) {
 		return errors.New("namespaces and sizes must be the same length")
-	} else if !slices.IsSorted(sizes) {
+	} else if reuseDocuments && !slices.IsSorted(sizes) {
 		return errors.New("sizes must be sorted")
 	}
 	pending := make([]namespacePendingUpserts, len(namespaces))
@@ -199,11 +206,15 @@ upsertLoop:
 		select {
 		case <-egCtx.Done():
 			break upsertLoop
-		case pb = <-prerenderedBuffers:
+		case buf, ok := <-prerenderedBuffers:
+			if !ok {
+				return errors.New("document generation ended before all namespace writes were scheduled")
+			}
+			pb = buf
 		}
 
 		var err error
-		pending, err = writeAcrossNamespaces(egCtx, pb, pending, eg, requestPrefix, requestSuffix, task)
+		pending, err = writeAcrossNamespaces(egCtx, pb, pending, eg, requestPrefix, requestSuffix, task, reuseDocuments)
 		if err != nil {
 			return fmt.Errorf("failed to write across namespaces: %w", err)
 		} else if len(pending) == 0 {
@@ -221,14 +232,12 @@ type prerenderedBuffer struct {
 	Offsets []int
 }
 
-func (pb *prerenderedBuffer) getNDocuments(n int) []byte {
-	if n > len(pb.Offsets) {
-		panic(errors.New("n is greater than the number of offsets"))
-	} else if n == len(pb.Offsets) {
-		return pb.Buffer
+func (pb *prerenderedBuffer) getDocuments(start, end int) []byte {
+	if end == len(pb.Offsets) {
+		return pb.Buffer[pb.Offsets[start]:]
 	}
 	// NB: -1 to exclude the trailing comma separator
-	return pb.Buffer[:pb.Offsets[n]-1]
+	return pb.Buffer[pb.Offsets[start] : pb.Offsets[end]-1]
 }
 
 func writeAcrossNamespaces(
@@ -238,14 +247,22 @@ func writeAcrossNamespaces(
 	eg *errgroup.Group,
 	requestPrefix, requestSuffix []byte,
 	task *output.TaskProgress,
+	reuseDocuments bool,
 ) ([]namespacePendingUpserts, error) {
 	for len(pending) > 0 && pending[0].Pending == 0 {
 		pending = pending[1:]
 	}
+	start := 0
 	for i := range pending {
-		n := min(pending[i].Pending, len(pb.Offsets))
+		n := min(pending[i].Pending, len(pb.Offsets)-start)
+		if n == 0 {
+			continue
+		}
 		ns := pending[i].Namespace
-		docs := pb.getNDocuments(n)
+		docs := pb.getDocuments(start, start+n)
+		if !reuseDocuments {
+			start += n
+		}
 		eg.Go(func() error {
 			_, _, err := ns.UpsertPrerendered(ctx,
 				[][]byte{requestPrefix, docs, requestSuffix},

@@ -80,6 +80,16 @@ func Run(
 	if def.QueryIterations > 0 && cfg.Duration != 0 {
 		return errors.New("--duration cannot be used with query_iterations")
 	}
+	for name, workload := range def.Workloads.Query {
+		if len(workload.NamespaceRange) != 0 {
+			if def.QueryIterations == 0 || len(def.Workloads.Query) != 1 {
+				return errors.New("namespace_range requires query_iterations and one selected workload; use --queries to select a tier")
+			}
+			if err := validateQueryNamespaceRange(workload.NamespaceRange, def.Namespaces); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
 	// Validate the output directory before doing any long-running work.
 	if cfg.OutputDir != "" {
 		if _, err := os.Stat(cfg.OutputDir); err == nil {
@@ -685,7 +695,14 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 	// Randomize the order of the namespaces, i.e.
 	// decorrelate the query distribution from the size of the namespace
 	indexes := make([]int, 0, len(sizes))
-	for i := range sizes {
+	start, end := 0, len(sizes)
+	if span := queryWorkload.NamespaceRange; len(span) != 0 {
+		if err := validateQueryNamespaceRange(span, len(sizes)); err != nil {
+			return nil, err
+		}
+		start, end = span[0], span[1]
+	}
+	for i := start; i < end; i++ {
 		if sizes[i] == 0 {
 			continue // Don't query zero-sized namespaces
 		}
@@ -762,6 +779,13 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 	}()
 	task.Detailf("executing queries at %.2f QPS (%s distribution)", qps, queryWorkload.QueryDistribution)
 	return queries, nil
+}
+
+func validateQueryNamespaceRange(span []int, count int) error {
+	if len(span) != 2 || span[0] < 0 || span[1] <= span[0] || span[1] > count {
+		return fmt.Errorf("namespace_range must be a nonempty half-open range within %d namespaces", count)
+	}
+	return nil
 }
 
 // UpsertLoad is a tuple of a namespace index and the number of documents to upsert.

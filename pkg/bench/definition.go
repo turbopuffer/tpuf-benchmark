@@ -147,6 +147,7 @@ type QueryWorkload struct {
 	// ActiveNamespacePct is the percentage of namespaces that will be queried.
 	// Defaults to 1.0 (i.e. all namespaces).
 	ActiveNamespacePct float64 `toml:"active_namespace_pct,omitempty"`
+	NamespaceRange     []int   `toml:"namespace_range,omitempty"`
 	// QueryTemplate is the template to use for querying the namespaces.
 	QueryTemplate Template `toml:"template"`
 	// QueryDistribution is the distribution of queries across the namespaces.
