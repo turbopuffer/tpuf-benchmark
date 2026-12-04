@@ -18,6 +18,7 @@ import (
 	"github.com/turbopuffer/turbopuffer-go"
 	"github.com/turbopuffer/turbopuffer-go/option"
 	"golang.org/x/exp/rand"
+	"golang.org/x/sync/errgroup"
 	"gonum.org/v1/gonum/stat/distuv"
 )
 
@@ -179,6 +180,23 @@ func Run(
 		}
 	}
 
+	if def.QueryWarmup > 0 && len(def.Workloads.Query) > 0 {
+		logger.NextStage(output.StageWarmingCache)
+		task := logger.Task("query warmup", int(def.QueryWarmup.Seconds()))
+		err := warmupQueries(ctx, def.QueryWarmup, sizes, def.Workloads.Query, task,
+			func(ctx context.Context, idx int, name string, workload *QueryWorkload) error {
+				var data any
+				if samples := groundTruthSamples[name]; len(samples) > 0 {
+					data = samples[0]
+				}
+				_, _, _, err := namespaces[idx].QueryWithData(ctx, workload.MaxRetries, workload.QueryTemplate, data, false)
+				return err
+			})
+		if err != nil {
+			return fmt.Errorf("query warmup: %w", err)
+		}
+	}
+
 	logger.NextStage(output.StageBenchmark)
 	logger.Detailf("starting benchmark; will run for %s", def.Duration)
 	benchTask := logger.Task("benchmark", int(def.Duration.Seconds()))
@@ -223,7 +241,10 @@ func Run(
 					select {
 					case <-ctx.Done():
 						return
-					case idx := <-queryLoad:
+					case idx, ok := <-queryLoad:
+						if !ok {
+							return
+						}
 						ns, size := namespaces[idx], sizes[idx]
 						if len(samples) > 0 {
 							sample := samples[(sampleIdx.Add(1)-1)%uint64(len(samples))]
@@ -306,6 +327,51 @@ func Run(
 
 	logger.NextStage(output.StageDone)
 	return nil
+}
+
+func warmupQueries(
+	ctx context.Context,
+	duration time.Duration,
+	sizes []int,
+	workloads map[string]*QueryWorkload,
+	task *output.TaskProgress,
+	query func(context.Context, int, string, *QueryWorkload) error,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, duration)
+	defer cancel()
+	group, warmCtx := errgroup.WithContext(ctx)
+	for name, workload := range workloads {
+		if workload.SkipWarmup {
+			continue
+		}
+		load, err := generateQueryLoad(warmCtx, sizes, workload, task)
+		if err != nil {
+			cancel()
+			_ = group.Wait()
+			return err
+		}
+		for range workload.Concurrency {
+			group.Go(func() error {
+				for {
+					select {
+					case <-warmCtx.Done():
+						return nil
+					case idx, ok := <-load:
+						if !ok || warmCtx.Err() != nil {
+							return nil
+						}
+						if err := query(warmCtx, idx, name, workload); err != nil {
+							if warmCtx.Err() != nil && errors.Is(err, warmCtx.Err()) {
+								return nil
+							}
+							return err
+						}
+					}
+				}
+			})
+		}
+	}
+	return group.Wait()
 }
 
 // purgeCache purges the cache of all the given namespaces.
@@ -546,6 +612,10 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 	}
 	activeNamespaces := int(float64(len(indexes)) * queryWorkload.ActiveNamespacePct)
 	indexes = indexes[:activeNamespaces]
+	if len(indexes) == 0 {
+		close(queries)
+		return queries, nil
+	}
 
 	// Build a query distribution which'll determine how queries are
 	// distributed across the namespaces.
@@ -591,7 +661,12 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 				close(queries)
 				return
 			case <-tkr.C:
-				queries <- indexes[queryDistribution.NextIndex()]
+				select {
+				case queries <- indexes[queryDistribution.NextIndex()]:
+				case <-ctx.Done():
+					close(queries)
+					return
+				}
 			}
 		}
 	}()

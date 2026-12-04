@@ -43,6 +43,7 @@ const (
 	DatasourceVDBBenchCohere1M          Kind = "VDBBenchCohere1M"
 	DatasourceVDBBenchCohere10M         Kind = "VDBBenchCohere10M"
 	DatasourceVDBBenchLAION100M         Kind = "VDBBenchLAION100M"
+	DatasourceRallyWikipedia            Kind = "RallyWikipedia"
 )
 
 // Valid returns true if the value is a known datasource ID.
@@ -55,7 +56,8 @@ func (v Kind) Valid() bool {
 		DatasourceTPCHLineitemSF10,
 		DatasourceVDBBenchCohere1M,
 		DatasourceVDBBenchCohere10M,
-		DatasourceVDBBenchLAION100M:
+		DatasourceVDBBenchLAION100M,
+		DatasourceRallyWikipedia:
 		return true
 	default:
 		return false
@@ -68,7 +70,7 @@ func (v *Kind) UnmarshalText(text []byte) error {
 	s := Kind(strings.TrimSpace(string(text)))
 	if !s.Valid() {
 		return fmt.Errorf(
-			"data source must be one of %q, %q, %q, %q, %q, %q, %q, or %q",
+			"data source must be one of %q, %q, %q, %q, %q, %q, %q, %q, or %q",
 			DatasourceRandom,
 			DatasourceCohereWikipediaEmbeddings,
 			DatasourceCohereMSMarco,
@@ -77,6 +79,7 @@ func (v *Kind) UnmarshalText(text []byte) error {
 			DatasourceVDBBenchCohere1M,
 			DatasourceVDBBenchCohere10M,
 			DatasourceVDBBenchLAION100M,
+			DatasourceRallyWikipedia,
 		)
 	}
 	*v = s
@@ -116,6 +119,8 @@ func Make(ctx context.Context, src Kind, cfg Config) Source {
 		return VDBBenchCohere10M(ctx, cfg)
 	case DatasourceVDBBenchLAION100M:
 		return VDBBenchLAION100M(ctx, cfg)
+	case DatasourceRallyWikipedia:
+		return &rallyWikipedia{dd: newDownloader(cfg)}
 	default:
 		panic(fmt.Errorf("unknown datasource %q", src))
 	}

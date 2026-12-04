@@ -1,11 +1,16 @@
 package bench
 
 import (
+	"bytes"
+	"encoding/json"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/turbopuffer/tpuf-benchmark/pkg/datasource"
 )
 
 func TestDefinition(t *testing.T) {
@@ -33,6 +38,43 @@ func TestDefinition(t *testing.T) {
 	// even if we didn't look in the right place.
 	if count == 0 {
 		t.Fatal("no definitions found; is the relative path still correct?")
+	}
+}
+
+func TestRallyWikipediaDefinition(t *testing.T) {
+	def, err := ParseDefinition("../../benchmarks/rally-wikipedia.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Duration != 300*time.Second || def.QueryWarmup != 10*time.Second ||
+		def.Setup.DocumentCount != 22_986_185 || def.Setup.PinReplicas != 1 ||
+		!def.Setup.WaitForIndexing || def.Setup.WaitForCacheHitRatio != 1 {
+		t.Fatalf("unexpected Rally setup or timing: %+v", def)
+	}
+	dir := t.TempDir()
+	err = os.WriteFile(filepath.Join(dir, "rally-wikipedia-83fd229-queries.csv"),
+		[]byte("query,probability\nCafé: Rally!,1\n"), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := def.Init(t.Context(), datasource.Config{CacheDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	w := def.Workloads.Query["bm25"]
+	if !w.Unthrottled || w.Concurrency != 20 {
+		t.Fatalf("unexpected load: %+v", w)
+	}
+	var buf bytes.Buffer
+	if err := w.QueryTemplate.Execute(&buf, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := json.Compact(&got, buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"top_k":20,"rank_by":["Sum",[["title","BM25","caf rally "],["content","BM25","caf rally "]]],"include_attributes":[],"consistency":{"level":"eventual"}}`
+	if got.String() != want {
+		t.Fatalf("got %s, want %s", got.String(), want)
 	}
 }
 
