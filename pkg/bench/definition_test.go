@@ -86,3 +86,46 @@ func TestParallelByDefault(t *testing.T) {
 		t.Fatalf("workload order %v doesn't cover all workloads", def.WorkloadOrder)
 	}
 }
+
+func TestInvalidWorkloadFailsAtParse(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+	}{
+		{"distribution", `
+[workload.query.ok]
+template = "{}"
+
+[workload.query.bad]
+template = "{}"
+query_distribution = "zipf"
+`},
+		{"active_namespace_pct", `
+[workload.query.bad]
+template = "{}"
+active_namespace_pct = 1.5
+`},
+		{"pareto_alpha", `
+[workload.query.bad]
+template = "{}"
+query_distribution = "pareto"
+query_pareto_alpha = -1.0
+`},
+		{"upsert_batch_size", `
+[workload.upsert.bad]
+document_template = "{}"
+upsert_template = "{}"
+upsert_batch_size = -1
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "def.toml")
+			src := "name = \"invalid\"\nsequential = true\n" + tc.src
+			if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseDefinition(path); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}

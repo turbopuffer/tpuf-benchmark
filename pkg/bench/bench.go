@@ -500,9 +500,6 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 
 	// It's common that only a subset of the namespaces are active at
 	// a given time. Simulate this here by trimming set of namespaces.
-	if queryWorkload.ActiveNamespacePct < 0 || queryWorkload.ActiveNamespacePct > 1 {
-		return nil, errors.New("namespace-active-pct must be between 0 and 1")
-	}
 	activeNamespaces := int(float64(len(indexes)) * queryWorkload.ActiveNamespacePct)
 	indexes = indexes[:activeNamespaces]
 
@@ -515,11 +512,7 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 	case "round-robin":
 		queryDistribution = NewRoundRobinQueryDistribution(len(indexes))
 	case "pareto":
-		alpha := queryWorkload.QueryParetoAlpha
-		if alpha < 0 {
-			return nil, errors.New("query-pareto-alpha must be greater than 0")
-		}
-		queryDistribution = NewParetoQueryDistribution(len(indexes), alpha)
+		queryDistribution = NewParetoQueryDistribution(len(indexes), queryWorkload.QueryParetoAlpha)
 	default:
 		return nil, fmt.Errorf("unsupported query distribution: %s", queryWorkload.QueryDistribution)
 	}
@@ -559,9 +552,6 @@ func generateUpsertLoad(ctx context.Context, n int, upsertWorkload *UpsertWorklo
 	upserts := make(chan UpsertLoad)
 
 	upsertSize := upsertWorkload.UpsertBatchSize
-	if upsertSize <= 0 {
-		return nil, errors.New("upsert-batch-size must be greater than 0")
-	}
 
 	// If the upserts per second is 0, never send any upserts
 	if upsertWorkload.WPS <= 0 {
