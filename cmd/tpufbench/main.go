@@ -231,9 +231,9 @@ func list(w io.Writer, dirs []string, nightlyOnly bool) error {
 // TODO(jackson): runSanity uses a random workload right now. We could consider
 // using the configured benchmark but just a few documents and queries in order
 // to validate the benchmark definition.
-func runSanity(ctx context.Context, client *turbopuffer.Client, nsPrefix string, logger *output.Logger) error {
+func runSanity(ctx context.Context, client *turbopuffer.Client, namespace string, logger *output.Logger) error {
 	logger.Detailf("running sanity check against API")
-	ns := bench.NewNamespace(ctx, client, fmt.Sprintf("%s_sanity", nsPrefix))
+	ns := bench.NewNamespace(ctx, client, namespace)
 
 	if err := ns.Clear(ctx); err != nil {
 		return fmt.Errorf("deleting existing documents: %w", err)

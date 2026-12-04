@@ -1,0 +1,42 @@
+name = "rally_wikipedia"
+namespaces = 1
+query_warmup = "10s"
+duration = "300s"
+description = """
+Rally Wikipedia corpus and weighted clickstream queries, with title and content
+BM25, top 20 IDs and scores only, and one pinned replica. Uses 20 unthrottled
+clients like the Elastic nightly standalone test, but does not reproduce
+Lucene query_string semantics or the nightly's full-source response.
+"""
+
+[setup]
+datasource = "RallyWikipedia"
+document_count = 22_986_185
+wait_for_indexing = true
+pin_replicas = 1
+wait_for_cache_hit_ratio = 1.0
+document_template = '{{ rally_wikipedia_document }}'
+upsert_template = """
+{
+    "upsert_rows": [{{ .UpsertBatchPlaceholder }}],
+    "disable_backpressure": true,
+    "schema": {
+        "title": {"type": "string", "filterable": false, "full_text_search": {"stemming": false, "remove_stopwords": false}},
+        "content": {"type": "string", "filterable": false, "full_text_search": {"stemming": false, "remove_stopwords": false}}
+    }
+}
+"""
+
+[workload.query.bm25]
+datasource = "RallyWikipedia"
+unthrottled = true
+concurrency = 20
+template = """
+{{ $q := json (rally_wikipedia_query) }}
+{
+    "top_k": 20,
+    "rank_by": ["Sum", [["title", "BM25", {{ $q }}], ["content", "BM25", {{ $q }}]]],
+    "include_attributes": [],
+    "consistency": {"level": "eventual"}
+}
+"""
