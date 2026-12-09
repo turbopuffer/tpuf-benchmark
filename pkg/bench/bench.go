@@ -235,6 +235,41 @@ func runWorkloads(
 			if err != nil {
 				return fmt.Errorf("failed to generate query load: %w", err)
 			}
+			runQuery := func(idx int) bool {
+				ns, size := namespaces[idx], sizes[idx]
+				performance, clientTime, err := ns.Query(ctx, queryWorkload.MaxRetries, queryWorkload.QueryTemplate)
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						logger.Errorf("error querying namespace %s: %v", ns.ID(), err)
+					}
+					return false
+				}
+				if performance != nil {
+					reporter.ReportQuery(queryWorkloadName, ns.ID(), size, clientTime, performance)
+				}
+				return true
+			}
+			if queryWorkload.Batch {
+				wg.Go(func() {
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case idx, ok := <-queryLoad:
+							if !ok {
+								return
+							}
+							queryWorkload.nextBatchID()
+							var batch sync.WaitGroup
+							for range queryWorkload.Concurrency {
+								batch.Go(func() { runQuery(idx) })
+							}
+							batch.Wait()
+						}
+					}
+				})
+				continue
+			}
 			for range queryWorkload.Concurrency {
 				wg.Go(func() {
 					for {
@@ -242,21 +277,8 @@ func runWorkloads(
 						case <-ctx.Done():
 							return
 						case idx := <-queryLoad:
-							ns, size := namespaces[idx], sizes[idx]
-							performance, clientTime, err := ns.Query(ctx, queryWorkload.MaxRetries, queryWorkload.QueryTemplate)
-							if err != nil {
-								if !errors.Is(err, context.Canceled) {
-									logger.Errorf("error querying namespace %s: %v", ns.ID(), err)
-								}
+							if !runQuery(idx) {
 								return
-							} else if performance != nil {
-								reporter.ReportQuery(
-									queryWorkloadName,
-									ns.ID(),
-									size,
-									clientTime,
-									performance,
-								)
 							}
 						}
 					}
@@ -477,7 +499,7 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 
 	// If the QPS is 0, never send any queries
 	qps := queryWorkload.QPS
-	if qps <= 0 {
+	if !queryWorkload.Batch && qps <= 0 {
 		go func() {
 			<-ctx.Done()
 			close(queries)
@@ -518,26 +540,33 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 	}
 
 	// Start generating query load in the background
-	interval := time.Duration(float64(time.Second) * (1 / qps))
 	go func() {
-		tkr := time.NewTicker(interval)
-		defer tkr.Stop()
+		defer close(queries)
+		var tkr *time.Ticker
+		if !queryWorkload.Batch {
+			tkr = time.NewTicker(time.Duration(float64(time.Second) * (1 / qps)))
+			defer tkr.Stop()
+		}
 		for {
-			select {
-			case <-ctx.Done():
-				close(queries)
-				return
-			case <-tkr.C:
+			if tkr != nil {
 				select {
 				case <-ctx.Done():
-					close(queries)
 					return
-				case queries <- indexes[queryDistribution.NextIndex()]:
+				case <-tkr.C:
 				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case queries <- indexes[queryDistribution.NextIndex()]:
 			}
 		}
 	}()
-	task.Detailf("executing queries at %.2f QPS (%s distribution)", qps, queryWorkload.QueryDistribution)
+	if queryWorkload.Batch {
+		task.Detailf("executing back-to-back batches of %d queries (%s distribution)", queryWorkload.Concurrency, queryWorkload.QueryDistribution)
+	} else {
+		task.Detailf("executing queries at %.2f QPS (%s distribution)", qps, queryWorkload.QueryDistribution)
+	}
 	return queries, nil
 }
 
