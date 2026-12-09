@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"strings"
+	"sync/atomic"
 	"text/template"
 	"time"
 
@@ -25,11 +27,16 @@ func ParseDefinition(path string) (*Definition, error) {
 	var def Definition
 	// Default to waiting for indexing.
 	def.Setup.WaitForIndexing = true
-	if _, err := toml.DecodeFile(path, &def); err != nil {
+	md, err := toml.DecodeFile(path, &def)
+	if err != nil {
 		return nil, err
 	}
 	def.RawTOML = string(raw)
+	def.WorkloadOrder = workloadOrder(md)
 	def.ensureDefaults()
+	if err := def.validate(); err != nil {
+		return nil, err
+	}
 	return &def, nil
 }
 
@@ -43,6 +50,14 @@ type Definition struct {
 	Description string          `toml:"description,omitempty"`
 	Setup       SetupDefinition `toml:"setup"`
 	Workloads   Workloads       `toml:"workload"`
+	// Sequential runs the workloads one after another, in the order in which
+	// they appear in the definition file, each for the full duration. By
+	// default, all workloads run in parallel for the duration.
+	Sequential bool `toml:"sequential,omitempty"`
+
+	// WorkloadOrder lists the workloads in the order in which they appear in
+	// the definition file.
+	WorkloadOrder []WorkloadRef `toml:"-"`
 
 	// RawTOML is the original TOML source text of the definition file.
 	RawTOML string `toml:"-"`
@@ -60,10 +75,64 @@ func (d *Definition) ensureDefaults() {
 	}
 }
 
+// validate checks the definition upfront, so that a misconfigured workload
+// doesn't only surface after earlier workloads have run.
+func (d *Definition) validate() error {
+	if n := len(d.Workloads.Query) + len(d.Workloads.Upsert); len(d.WorkloadOrder) != n {
+		return fmt.Errorf("found %d workload(s) in the definition file, but %d were decoded", len(d.WorkloadOrder), n)
+	}
+	for name, w := range d.Workloads.Query {
+		if err := w.validate(); err != nil {
+			return fmt.Errorf("query workload %q: %w", name, err)
+		}
+	}
+	for name, w := range d.Workloads.Upsert {
+		if err := w.validate(); err != nil {
+			return fmt.Errorf("upsert workload %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // Workloads matches TOML [workload.query.<name>] nested tables.
 type Workloads struct {
 	Query  map[string]*QueryWorkload  `toml:"query"`
 	Upsert map[string]*UpsertWorkload `toml:"upsert"`
+}
+
+// WorkloadKind is the kind of a workload: query or upsert.
+type WorkloadKind string
+
+const (
+	WorkloadKindQuery  WorkloadKind = "query"
+	WorkloadKindUpsert WorkloadKind = "upsert"
+)
+
+// WorkloadRef identifies a workload of a definition.
+type WorkloadRef struct {
+	Kind WorkloadKind
+	Name string
+}
+
+// workloadOrder returns the workloads of a definition in the order in which
+// they appear in the TOML file.
+func workloadOrder(md toml.MetaData) []WorkloadRef {
+	var refs []WorkloadRef
+	seen := make(map[WorkloadRef]bool)
+	for _, key := range md.Keys() {
+		if len(key) != 3 || key[0] != "workload" {
+			continue
+		}
+		ref := WorkloadRef{Kind: WorkloadKind(key[1]), Name: key[2]}
+		if ref.Kind != WorkloadKindQuery && ref.Kind != WorkloadKindUpsert {
+			continue
+		}
+		if !seen[ref] {
+			seen[ref] = true
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }
 
 // SetupDefinition defines the setup for the benchmark.
@@ -105,10 +174,9 @@ type QueryWorkload struct {
 	QPS         float64         `toml:"qps"`
 	Concurrency int             `toml:"concurrency,omitempty"`
 	MaxRetries  int             `toml:"max_retries,omitempty"`
-	// Batch sends Concurrency queries at once and waits for all of them before
-	// the next batch, which starts immediately. Queries in a batch render the
-	// same {{ .BatchID }}. QPS is ignored, except that QPS <= 0 disables the
-	// workload.
+	// Batch runs back-to-back batches of Concurrency queries against one
+	// namespace, waiting for each batch to finish before starting the next.
+	// Queries in a batch share the same {{ batch_id }}. QPS is ignored.
 	Batch bool `toml:"batch,omitempty"`
 	// ActiveNamespacePct is the percentage of namespaces that will be queried.
 	// Defaults to 1.0 (i.e. all namespaces).
@@ -121,6 +189,13 @@ type QueryWorkload struct {
 	// QueryParetoAlpha is the alpha parameter for the Pareto distribution of
 	// queries.
 	QueryParetoAlpha float64 `toml:"query_pareto_alpha,omitempty"`
+
+	batchID atomic.Uint64
+}
+
+func (w *QueryWorkload) nextBatchID() {
+	// Fit in 53 bits so JSON consumers parse it exactly.
+	w.batchID.Store(rand.Uint64N(1 << 53))
 }
 
 func (w *QueryWorkload) ensureDefaults() {
@@ -131,6 +206,22 @@ func (w *QueryWorkload) ensureDefaults() {
 	w.ActiveNamespacePct = defaultValue(w.ActiveNamespacePct, 1.0)
 	w.QueryDistribution = defaultValue(w.QueryDistribution, "uniform")
 	w.QueryParetoAlpha = defaultValue(w.QueryParetoAlpha, 1.5)
+}
+
+func (w *QueryWorkload) validate() error {
+	if w.ActiveNamespacePct < 0 || w.ActiveNamespacePct > 1 {
+		return errors.New("active_namespace_pct must be between 0 and 1")
+	}
+	switch w.QueryDistribution {
+	case "uniform", "round-robin":
+	case "pareto":
+		if w.QueryParetoAlpha <= 0 {
+			return errors.New("query_pareto_alpha must be greater than 0")
+		}
+	default:
+		return fmt.Errorf("unsupported query distribution: %s", w.QueryDistribution)
+	}
+	return nil
 }
 
 // UpsertWorkload defines an upsert workload.
@@ -148,6 +239,13 @@ func (w *UpsertWorkload) ensureDefaults() {
 	w.WPS = defaultValue(w.WPS, 10.0)
 	w.Concurrency = defaultValue(w.Concurrency, 8)
 	w.UpsertBatchSize = defaultValue(w.UpsertBatchSize, 1)
+}
+
+func (w *UpsertWorkload) validate() error {
+	if w.UpsertBatchSize <= 0 {
+		return errors.New("upsert_batch_size must be greater than 0")
+	}
+	return nil
 }
 
 func defaultValue[T comparable](v, dv T) T {
@@ -249,7 +347,15 @@ func (d *Definition) Init(ctx context.Context, cfg datasource.Config) error {
 		return fmt.Errorf("parsing setup templates: %w", err)
 	}
 	for name, workload := range d.Workloads.Query {
-		if err := initTemplates(workload.Datasource, &workload.QueryTemplate); err != nil {
+		workload.nextBatchID()
+		funcs := makeFuncMap(ctx, getDatasource(workload.Datasource))
+		funcs["batch_id"] = func() uint64 {
+			if workload.Batch {
+				return workload.batchID.Load()
+			}
+			return rand.Uint64N(1 << 53)
+		}
+		if err := workload.QueryTemplate.parse(funcs); err != nil {
 			return fmt.Errorf("parsing query workload %q template: %w", name, err)
 		}
 	}

@@ -34,6 +34,27 @@ To see a list of all available configuration options, run:
 ./tpufbench run --help
 ```
 
+### Running workloads sequentially
+
+By default, all `[workload.*]` tables of a benchmark definition run in parallel
+for `duration`. Set `sequential = true` at the top level of the definition to
+run them one after another instead, in the order in which they appear in the
+file, each for `duration`:
+
+```toml
+name = "my_benchmark"
+duration = "5m"
+sequential = true
+
+[workload.query.knn]
+# ...
+
+[workload.query.fts]
+# ...
+```
+
+Each workload's throughput is then computed over the time it ran.
+
 ### Reproducing website benchmarks
 
 All benchmarks were run on a c2-standard-30 instance running in GCP
