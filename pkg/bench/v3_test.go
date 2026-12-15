@@ -33,6 +33,9 @@ func TestV3TemplatesRenderJSON(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("finding v3 definitions: %d files, %v", len(files), err)
 	}
+	if len(files) < 95 || len(files) > 110 {
+		t.Fatalf("expected roughly 100 essential v3 runners, found %d", len(files))
+	}
 	ctx := context.Background()
 	cfg := datasource.Config{Seed: 1, VectorDimensions: 1024}
 	rendered := 0

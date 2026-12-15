@@ -7,16 +7,17 @@ billing/usage and deployment data collected separately.
 
 | Group | Runners | Coverage |
 | --- | ---: | --- |
-| `scale` | 273 | Every valid scale and deployment for nine query shapes; separate Count, Sum, Avg, Min/Max, and p99 ApproxPercentile runs |
-| `sweeps` | 393 | Reference-point changes; combined aggregate request |
+| `scale` | 30 | Nine shapes at three reference points, plus 10B ANN/BM25 and 100B ANN |
+| `sweeps` | 36 | Selectivity, result limits, writes with both consistency levels, cache, and pinning at 10M docs |
+| `multitenant` | 8 | Uniform vs. Pareto traffic, cold cache, and 100 MB/s writes with both consistency levels for ANN and BM25 |
 | `variants` | 9 | BM25 input word counts 1/2/4/8, regex literal lengths, fuzzy edit distances 1/2 |
-| `oneoffs` | 896 | Fixed, runnable portions of planning table rows 10–36, including 14 independent web-analytics query shapes |
-| `indexing` | 17 | Setup and wait-for-indexing, no measured query or live upsert phase (rows 37–42) |
-| **Total** | **1,588** | |
+| `oneoffs` | 16 | Filter correlation, signal boost, type-ahead, log search, ID lookup, group-by, web analytics, backpressure, replica and shard scaling |
+| `indexing` | 6 | Setup and wait-for-indexing for ANN, BM25, filter/trigram/sparse, full schema, sharded, and multitenant workloads |
+| **Total** | **105** | |
 
 ## Grid and naming
 
-- **Scale:** 1M/10M/100M/1B/10B/100B total docs, uniformly split over 1/1K/1M
+- **Scale:** 10M/100M/1B/10B/100B total docs, uniformly split over 1 or 1M
   namespaces, at least 1K docs per namespace. Shards are assigned on creation:
   1 through 100M docs per namespace, then 4/32/256 at 1B/10B/100B per namespace
   (respectively). Provision an org with the appropriate sharding entitlement and
@@ -26,7 +27,8 @@ billing/usage and deployment data collected separately.
 - **Queries:** dense ANN and exact kNN, sparse kNN, single-field BM25, ANN+BM25
   RRF, regex, fuzzy, timestamp order-by, and aggregates. Ranked result limits
   are 10/1K/10K (also each hybrid leg's limit); ungrouped aggregates don't have a
-  result-limit dimension. A uniform uint bucket and `Lt` give nominal 0.1%, 1%,
+  result-limit dimension and combine Count, Sum, Avg, Min, Max and p99
+  ApproxPercentile in a single request. A uniform uint bucket and `Lt` give nominal 0.1%, 1%,
   10%, 50%, and 90% selectivity, in addition to unfiltered. Exact kNN needs a
   predicate; its unfiltered case uses matching-all `id >= 0`. For regex/fuzzy,
   the bucket is an additional predicate; selectivity is not the text hit rate.
@@ -39,8 +41,8 @@ billing/usage and deployment data collected separately.
   (`alpha = 1.16`, nominal 80/20, only with 1K+ namespaces). Cold bypasses the
   cache and runs for 5m; warm requests cache warming and runs for 10m; hot also
   waits for a 1.0 hit ratio and is excluded at 1M namespaces. Default offered
-  QPS/concurrency is 100/32, 500/128, and 5,000/512 respectively as namespace
-  count increases, independent of cache mode. Exact kNN and analytics cap load at
+  QPS/concurrency is 100/32 for one namespace and 5,000/512 for 1M namespaces,
+  independent of cache mode. Exact kNN and analytics cap load at
   10/8 for expensive scans unless a one-off specifies a rate.
 - **Concurrent writes:** omitted for no writes; 1/10/100 decimal MB/s
   across all namespaces otherwise. 100 MB/s requires 1K+ namespaces to stay
@@ -51,12 +53,17 @@ billing/usage and deployment data collected separately.
   measurement of request bytes or a throughput guarantee; compare against
   `upserts.csv` bytes per elapsed second.
 
-The scale baseline is unfiltered, k10, eventual, warm, no writes, and sustained
-for one namespace or power law otherwise. Change one dimension at a time from
-R1 (10M/1ns/unpinned), R2 (1B/1Mns/unpinned), and R3 (1B/1ns/pinned), except that
-each write rate runs with both consistencies. Baselines already in the scale
-ladder are not duplicated in the sweeps. This isolates the cost of each change
-without requiring the roughly 160K-run full cross-product.
+The scale baseline is unfiltered, k10 where applicable, eventual, warm, no
+writes, and sustained for one namespace or power law otherwise. Every shape
+runs at 10M/1ns/unpinned, 1B/1ns/pinned, and 1B/1Mns/unpinned. The pinned
+10B and 100B runs test the large-namespace frontier separately.
+
+The focused 10M sweeps cover selectivity and cache for ANN, BM25, and regex;
+larger result limits for ANN, exact kNN, and BM25; writes for ANN and BM25; and
+a pinned ANN comparison. The 1M-namespace sweeps reuse the ANN and BM25 power-law
+baselines. Each comparison changes one dimension, except that write rates run
+with both consistency levels. The catalog omits the full cross-product and
+uses representative one-offs rather than every planning-table variant.
 
 Names encode shape, total docs, namespace count, shard count, pinning, filter,
 k, consistency, cache, writes, traffic, and any shape-specific variant, e.g.
@@ -88,8 +95,5 @@ an API endpoint, verify matching cardinalities, or download entire datasets.
   data. Setup-only indexing reports end-to-end ingest and time to fully
   indexed; custom batch sizes and shard-scaled writer schedules in rows 37–42
   aren't TOML controls.
-- Query-time embedding compares paths, not the same precomputed query
-  embedding (14). Hybrid model reranking (22) reranks the combined candidate
-  pool directly; chaining RRF followed by a model needs external orchestration.
 - Index rebuild (43), branch/copy (44), client-network placement (45), and BYOC
   provisioning (46) are outside this runner.

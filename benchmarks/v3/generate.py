@@ -13,10 +13,10 @@ import struct
 M = 1_000_000
 B = 1_000 * M
 SHAPES = ("ann", "knn", "sparse", "bm25", "hybrid", "regex", "fuzzy", "orderby", "aggregate")
-SIZES = (M, 10*M, 100*M, B, 10*B, 100*B)
 CUTOFF = {"unfiltered": None, "sel0p1": 1, "sel1": 10, "sel10": 100, "sel50": 500, "sel90": 900}
 AGGS = {"count": ["Count"], "sum": ["Sum", "value"], "avg": ["Avg", "value"],
-        "minmax": ["Min", "value"], "percentile": ["ApproxPercentile", "value", 0.99]}
+        "minimum": ["Min", "value"], "maximum": ["Max", "value"],
+        "percentile": ["ApproxPercentile", "value", 0.99]}
 WORDS = "search result vector analytics ranking puffer engine object cloud storage text index query data network cache".split()
 ROOT = Path(__file__).resolve().parent
 
@@ -74,7 +74,6 @@ class Spec:
     traffic: str = "sustained"
     variant: str = ""
     dims: int = 0
-    dtype: str = "f16"
     shards: int = 0
     terms: int = 2
     qps: int = 0
@@ -106,14 +105,6 @@ def sparse(n):
                               for i in range(n)) + "}")
 
 
-def aggregates(mode=""):
-    if mode == "minmax":
-        return {"minimum": ["Min", "value"], "maximum": ["Max", "value"]}
-    if mode:
-        return {mode: AGGS[mode]}
-    return {**AGGS, "maximum": ["Max", "value"]}
-
-
 def and_filters(*clauses):
     clauses = [c for c in clauses if c]
     return ["And", clauses] if len(clauses) > 1 else clauses[0] if clauses else None
@@ -140,26 +131,16 @@ class Workload:
 
     def vector(self):
         d = self.s.dimensions
-        if self.s.dtype == "i8":
-            integer = "{{ $x := number_between 0 256 }}{{ if lt $x 128 }}-{{ sub 128 $x }}{{ else }}{{ sub $x 128 }}{{ end }}"
-            vector = Raw("[" + integer + "{{ range N " + str(d-1) + " }}," + integer + "{{ end }}]")
-        elif d > 1024:
-            # The runner's random source only generates 1024 values per call.
-            value = '{{ printf "0.%06d" (number_between 0 1000000) }}'
-            vector = Raw("[" + value + "{{ range N " + str(d-1) + " }}," + value + "{{ end }}]")
-        else:
-            vector = go(f"vector {d}")
-        self.add("vector", vector, {"type": f"[{d}]{self.s.dtype}", "ann": True})
+        vector = go(f"vector {d}")
+        self.add("vector", vector, {"type": f"[{d}]f16", "ann": True})
         return vector
 
-    def text(self, field="text", tokenizer=None, short=False, custom=None):
-        opts = True if tokenizer is None else tokenizer
-        if custom is None:
-            vocab = 'one_of ' + " ".join(json.dumps(word) for word in WORDS)
-            count = 8 if short else 297
-            custom = Raw('{{ $text := "" }}{{ range N ' + str(count) + ' }}'
-                         '{{ $text = printf "%s%s " $text (' + vocab + ') }}{{ end }}{{ json $text }}')
-        self.add(field, custom, {"type": "string", "full_text_search": opts})
+    def text(self, short=False):
+        vocab = 'one_of ' + " ".join(json.dumps(word) for word in WORDS)
+        count = 8 if short else 297
+        text = Raw('{{ $text := "" }}{{ range N ' + str(count) + ' }}'
+                   '{{ $text = printf "%s%s " $text (' + vocab + ') }}{{ end }}{{ json $text }}')
+        self.add("text", text, {"type": "string", "full_text_search": True})
 
     def pattern_text(self, field="message", glob=False, filterable=False):
         self.add(field, go('json (printf "%s %s %s" (string 80) '
@@ -225,7 +206,7 @@ class Workload:
         elif shape == "orderby":
             self.ranked(["ts", "desc"])
         elif shape == "aggregate":
-            self.body = {"aggregate_by": aggregates(s.variant)}
+            self.body = {"aggregate_by": AGGS}
         else:
             raise ValueError(shape)
         return self
@@ -301,7 +282,7 @@ def write_file(group, workload):
     assert s.traffic != "powerlaw" or s.ns >= 1000
     desc = f"v3 {s.shape}; {s.docs:,} total docs across {s.ns:,} namespaces; {s.shard_count} shard(s) per namespace."
     if "vector" in workload.schema:
-        desc += f" {s.dimensions}d {s.dtype} cosine vectors; setup datasource {workload.source}."
+        desc += f" {s.dimensions}d f16 cosine vectors; setup datasource {workload.source}."
     if s.pinned:
         desc += (" Before measuring, seed the namespace and configure pinning via metadata "
                  "(pinning config), then wait for the requested replicas to be ready and "
@@ -356,33 +337,32 @@ def write_file(group, workload):
 
 def core():
     for shape in SHAPES:
-        for docs, ns, pinned in product(SIZES, (1, 1000, M), (False, True)):
-            if docs // ns < 1000 or (pinned and ns != 1):
-                continue
-            base = Spec(shape, docs, ns, pinned, traffic="powerlaw" if ns > 1 else "sustained")
-            if shape == "aggregate":
-                for fn in AGGS:
-                    write_file("scale", Workload(replace(base, k=0, variant=fn)).configure())
-            else:
-                write_file("scale", Workload(base).configure())
-        for ref in (Spec(shape, 10*M), Spec(shape, B, M, traffic="powerlaw"), Spec(shape, B, pinned=True)):
-            if shape == "aggregate":
-                ref = replace(ref, k=0)
-            variants = [replace(ref, selectivity=f) for f in CUTOFF if f != "unfiltered"]
-            if shape != "aggregate":
-                variants += [replace(ref, k=k) for k in (1000, 10000)]
-            else:
-                # No top_k for ungrouped aggregates; keep a combined baseline.
-                variants += [ref]
-            variants += [replace(ref, cache=c) for c in ("cold", "hot") if c != "hot" or ref.ns < M]
-            if ref.ns == M:
-                variants += [replace(ref, traffic="sustained")]
-            variants += [replace(ref, consistency="strong")]
-            variants += [replace(ref, writes=w, consistency=c)
-                         for w, c in product((1, 10, 100), ("strong", "eventual"))
-                         if w != 100 or ref.ns >= 1000]
-            for spec in variants:
-                write_file("sweeps", Workload(spec).configure())
+        for docs, ns, pinned in ((10*M, 1, False), (B, 1, True), (B, M, False)):
+            spec = Spec(shape, docs, ns, pinned, k=0 if shape == "aggregate" else 10,
+                        traffic="powerlaw" if ns == M else "sustained")
+            write_file("scale", Workload(spec).configure())
+    for shape, docs in (("ann", 10*B), ("bm25", 10*B), ("ann", 100*B)):
+        write_file("scale", Workload(Spec(shape, docs, pinned=True)).configure())
+
+    for shape in ("ann", "bm25", "regex"):
+        ref = Spec(shape, 10*M)
+        for selectivity in CUTOFF:
+            if selectivity != "unfiltered":
+                write_file("sweeps", Workload(replace(ref, selectivity=selectivity)).configure())
+        for cache in ("cold", "hot"):
+            write_file("sweeps", Workload(replace(ref, cache=cache)).configure())
+    for shape, k in product(("ann", "knn", "bm25"), (1000, 10000)):
+        write_file("sweeps", Workload(Spec(shape, 10*M, k=k)).configure())
+    for shape, writes, consistency in product(("ann", "bm25"), (1, 10), ("strong", "eventual")):
+        write_file("sweeps", Workload(Spec(shape, 10*M, writes=writes, consistency=consistency)).configure())
+    write_file("sweeps", Workload(Spec("ann", 10*M, pinned=True)).configure())
+
+    for shape in ("ann", "bm25"):
+        ref = Spec(shape, B, M, traffic="powerlaw")
+        for spec in (replace(ref, traffic="sustained"), replace(ref, cache="cold"),
+                     replace(ref, writes=100, consistency="strong"), replace(ref, writes=100)):
+            write_file("multitenant", Workload(spec).configure())
+
     for terms in (1, 2, 4, 8):
         write_file("variants", Workload(Spec("bm25", 10*M, terms=terms, variant=f"terms{terms}")).configure())
     for variant in ("longliteral", "shortliteral", "noliteral"):
@@ -400,204 +380,86 @@ def oneoff(row, shape, docs=10*M, base=None, **opts):
 
 
 def oneoffs():
-    emit = lambda w: write_file("oneoffs", w)
-    for sel, k, correlation in product(("sel1", "sel10"), (10, 1000), ("correlated", "anticorrelated")):
-        w = oneoff(10, "ann-correlation", k=k, selectivity=sel, variant=correlation)
+    for correlation in ("correlated", "anticorrelated"):
+        w = oneoff(10, "ann-correlation", selectivity="sel10", variant=correlation)
         w.vector()
         # Opposite first-axis clusters with a shared component in the other dimensions.
         w.row["vector"] = Raw('[{{ if lt $bucket 500 }}100{{ else }}-100{{ end }}'
                               '{{ range N 1023 }},{{ number_between 0 2 }}{{ end }}]')
         w.row["bucket"] = Raw('{{ $bucket := number_between 0 1000 }}{{ $bucket }}')
-        w.add("label", Raw("{{ if lt $bucket " + str(CUTOFF[sel]) + " }}1{{ else }}0{{ end }}"), "uint")
+        w.add("label", Raw("{{ if lt $bucket " + str(CUTOFF[w.s.selectivity]) + " }}1{{ else }}0{{ end }}"), "uint")
         # Use the same label distribution while flipping the query's cluster.
         w.ranked(["vector", "ANN", [100 if correlation == "correlated" else -100] + [0]*1023])
         w.filters = ["label", "Eq", 1]
-        emit(w)
+        write_file("oneoffs", w)
 
-    for op in ("eq", "in10", "range", "containsany", "containsalltokens", "and3", "or3"):
-        w = oneoff(11, "ann-operator", base="ann", selectivity="sel10", variant=op)
-        w.add("label", go("number_between 0 10"), "uint")
-        w.add("tags", [go("number_between 0 10")], "[]uint")
-        w.add("token", Raw('{{ if lt (number_between 0 10) 1 }}"target"{{ else }}"other"{{ end }}'),
-              {"type": "string", "full_text_search": True})
-        eq, bound = ["label", "Eq", 0], ["bucket", "Lt", 100]
-        w.filters = {"eq": eq, "in10": ["bucket", "In", list(range(10))],
-                     "range": and_filters(["bucket", "Gte", 400], ["bucket", "Lt", 500]),
-                     "containsany": ["tags", "ContainsAny", [0]],
-                     "containsalltokens": ["token", "ContainsAllTokens", "target"],
-                     "and3": and_filters(["bucket", "Lt", 400], ["ts", "Lt", 1_296_000], ["value", "Lt", 50_000]),
-                     "or3": ["Or", [["bucket", "Lt", 34], ["ts", "Lt", 88_128], ["value", "Lt", 3400]]]}[op]
-        if op == "in10":
-            w.add("band", go("number_between 0 100"), "uint")
-            w.filters[0] = "band"
-        emit(w)
-    for dims, dtype, k in product((256, 768, 1536, 3072), ("f32", "f16", "i8"), (10, 1000)):
-        emit(oneoff(12, "ann-vector", base="ann", dims=dims, dtype=dtype, k=k, variant=f"{dims}d-{dtype}"))
-    for k, payload in product((10, 1000, 10000), ("idonly", "five", "allscalars", "allvector")):
-        w = oneoff(13, "ann-payload", base="ann", k=k, variant=payload)
-        for i in range(8):
-            w.add(f"scalar{i}", number(100_000), "uint")
-        w.body["include_attributes"] = {"idonly": False, "five": ["bucket", "value", "ts", "scalar0", "scalar1"],
-                                         "allscalars": [n for n in w.row if n not in ("id", "vector")],
-                                         "allvector": list(n for n in w.row if n != "id")}[payload]
-        emit(w)
-    for mode in ("embed", "vector"):
-        w = oneoff(14, "ann-query-input", base="ann", dims=2048, variant=mode)
-        w.note += " Compares query paths on synthetic vectors, not retrieval quality or the same precomputed embedding."
-        if mode == "embed":
-            w.body["rank_by"][2] = ["Embed", words(4), {"model": "nvidia/nemotron-3-embed-8b"}]
-        emit(w)
+    w = oneoff(16, "bm25-boost", variant="all")
+    w.text()
+    w.add("stock", go("one_of true false"), "bool")
+    w.ranked(["Sum", [
+        ["text", "BM25", words(2)],
+        ["Saturate", ["Attribute", "value"], {"midpoint": 100}],
+        ["Decay", ["Dist", ["Attribute", "ts"], 2_592_000], {"midpoint": 86_400}],
+        ["Product", 2, ["stock", "Eq", True]],
+    ]])
+    write_file("oneoffs", w)
 
-    for sel, k, n, op in product(("unfiltered", "sel10"), (10, 1000), (2, 4), ("Sum", "Max")):
-        w = oneoff(15, "bm25-multifield", selectivity=sel, k=k, variant=f"{n}fields-{op.lower()}")
-        fields = [f"text{i}" for i in range(n)]
-        for field in fields:
-            w.text(field, short=field != "text0")
-        w.ranked([op, [["Product", i+1, [field, "BM25", words(2)]] for i, field in enumerate(fields)]])
-        emit(w)
-    for k, signal in product((10, 1000), ("popularity", "recency", "instock", "all")):
-        w = oneoff(16, "bm25-boost", k=k, variant=signal)
-        w.text()
-        w.add("stock", go("one_of true false"), "bool")
-        boosts = {"popularity": ["Saturate", ["Attribute", "value"], {"midpoint": 100}],
-                  "recency": ["Decay", ["Dist", ["Attribute", "ts"], 2_592_000], {"midpoint": 86_400}],
-                  "instock": ["Product", 2, ["stock", "Eq", True]]}
-        w.ranked(["Sum", [["text", "BM25", words(2)]] +
-                  (list(boosts.values()) if signal == "all" else [boosts[signal]])])
-        emit(w)
-    for n in (1, 2, 3, 5):
-        w = oneoff(17, "bm25-prefix", variant=f"prefix{n}")
-        w.text(short=True)
-        w.ranked(["text", "BM25", "search"[:n], {"last_as_prefix": True}])
-        emit(w)
-    for k, n, mode in product((10, 1000), (2, 3, 5), ("bm25", "filteronly")):
-        w = oneoff(18, "bm25-phrase", k=k, variant=f"{n}tokens-{mode}")
-        w.text()
-        w.filters = ["text", "ContainsTokenSequence", words(n)]
-        w.ranked(["text", "BM25", words(n)] if mode == "bm25" else ["id", "asc"])
-        emit(w)
-    for mode in ("wordv4", "stemmed", "smartcn", "kuromoji", "pretokenized"):
-        w = oneoff(19, "bm25-tokenizer", variant=mode)
-        tokenizer = {"wordv4": "word_v4", "stemmed": "word_v4", "pretokenized": "pre_tokenized_array"}.get(mode, mode)
-        opts = {"tokenizer": tokenizer}
-        if mode == "stemmed":
-            opts.update(language="english", stemming=True, remove_stopwords=True)
-        if mode == "pretokenized":
-            w.add("text", WORDS, {"type": "[]string", "full_text_search": opts})
-        elif mode in ("smartcn", "kuromoji"):
-            phrase = "搜索引擎 数据 索引" if mode == "smartcn" else "検索 エンジン インデックス"
-            w.text(tokenizer=opts, custom=quoted(phrase * 30))
-        else:
-            w.text(tokenizer=opts)
-        query = WORDS[:2] if mode == "pretokenized" else quoted(phrase) if mode in ("smartcn", "kuromoji") else words(2)
-        w.ranked(["text", "BM25", query])
-        emit(w)
+    w = oneoff(17, "bm25-prefix", variant="prefix3")
+    w.text(short=True)
+    w.ranked(["text", "BM25", "sea", {"last_as_prefix": True}])
+    write_file("oneoffs", w)
 
-    for window, c, writes in product((3600, 86400, 604800), ("strong", "eventual"), (0, 10)):
-        w = oneoff(20, "log-search", 100*M, base="regex", k=100, writes=writes, consistency=c, variant=f"window{window}s-service1pct")
-        w.add("service", number(100), "uint")
-        w.filters = and_filters(w.filters, ["service", "Eq", 7], ["ts", "Gte", 2_592_000-window])
-        w.ranked(["ts", "desc"])
-        emit(w)
-    for mode, freq, pattern in product(("Glob", "IGlob"), (1, 100), ("prefix", "suffix", "infix")):
-        w = oneoff(21, "glob", 100*M, k=100, variant=f"{mode.lower()}-{freq}bps-{pattern}")
-        match = {"prefix": "markerbody", "suffix": "bodymarker", "infix": "bodymarkerbody"}[pattern]
-        w.add("url", Raw('{{ if lt (number_between 0 10000) ' + str(freq) + ' }}' +
-                         encode(match) + '{{ else }}"unmatched"{{ end }}'),
-              {"type": "string", "glob": True})
-        w.filters = ["url", mode, {"prefix": "marker*", "suffix": "*marker", "infix": "*marker*"}[pattern]]
-        w.ranked(["id", "asc"])
-        emit(w)
-    for candidates in (50, 100, 200):
-        w = oneoff(22, "hybrid-model-rerank", base="hybrid", variant=f"{candidates}candidates")
-        for leg in w.body["queries"]:
-            leg["limit"] = candidates
-            leg["include_attributes"] = ["text"]
-        w.body["rerank_by"] = {"model": "zeroentropy/zerank-2", "attribute": "text", "query": go("$q.Text | json")}
-        w.note += " Model reranks the union of ANN and BM25 candidates directly; chaining RRF and model reranking is unsupported."
-        emit(w)
-    for k, c, writes in product((1, 10, 100, 1000), ("strong", "eventual"), (0, 10)):
-        w = oneoff(23, "id-lookup", 100*M, k=k, consistency=c, writes=writes)
-        ids = Raw("[{{ id }}{{ range N " + str(k-1) + " }},{{ id }}{{ end }}]")
-        w.filters = ["id", "Eq", go("id")] if k == 1 else ["id", "In", ids]
-        w.ranked(["id", "asc"])
-        w.body["include_attributes"] = True
-        emit(w)
-    for k in (1, 3, 10):
-        w = oneoff(24, "ann-diversify", base="ann", k=100, variant=f"percategory{k}")
-        w.add("category", number(1000), "uint")
-        w.body["limit"] = {"total": 100, "per": {"attributes": ["category"], "limit": k}}
-        w.body["include_attributes"] = ["category"]
-        emit(w)
-    for docs, pinned, sel, k, c, cache, key in product(
-            (M, 10*M, 100*M, B), (False, True), ("unfiltered", "sel10"), (100, 10000),
-            ("strong", "eventual"), ("cold", "warm"), ("10", "1000", "100000", "composite", "foreach")):
-        w = oneoff(25, "group-by", docs, pinned=pinned, selectivity=sel, k=k, consistency=c, cache=cache, variant=f"key{key}")
-        w.add("key", number(int(key) if key.isdigit() else 1000), "uint")
-        w.add("tags", [number(1000), number(1000, 500)], "[]uint")
-        groups = ["key", "bucket"] if key == "composite" else [{"tag": ["ForEachUnique", "tags"]}] if key == "foreach" else ["key"]
-        w.body = {"aggregate_by": {f: AGGS[f] for f in ("count", "sum", "avg")}, "group_by": groups, "limit": k}
-        emit(w)
-    web_analytics(emit)
-    for shape, c, disabled in product(("ann", "bm25"), ("strong", "eventual"), (False, True)):
-        w = oneoff(29, "backpressure-" + shape, base=shape, selectivity="sel10", writes=32, consistency=c,
+    w = oneoff(20, "log-search", 100*M, base="regex", k=100, writes=10, consistency="strong",
+               variant="window86400s-service1pct")
+    w.add("service", number(100), "uint")
+    w.filters = and_filters(w.filters, ["service", "Eq", 7], ["ts", "Gte", 2_592_000 - 86_400])
+    w.ranked(["ts", "desc"])
+    write_file("oneoffs", w)
+
+    w = oneoff(23, "id-lookup", 100*M, k=10, consistency="strong")
+    w.filters = ["id", "In", Raw("[{{ id }}{{ range N 9 }},{{ id }}{{ end }}]")]
+    w.ranked(["id", "asc"])
+    w.body["include_attributes"] = True
+    write_file("oneoffs", w)
+
+    w = oneoff(25, "group-by", 100*M, selectivity="sel10", k=10000, variant="key1000")
+    w.add("key", number(1000), "uint")
+    w.add("tags", [number(1000), number(1000, 500)], "[]uint")
+    w.body = {"aggregate_by": {f: AGGS[f] for f in ("count", "sum", "avg")}, "group_by": ["key"], "limit": w.s.k}
+    write_file("oneoffs", w)
+    web_analytics()
+
+    for disabled in (False, True):
+        w = oneoff(29, "backpressure-ann", base="ann", selectivity="sel10", writes=32, consistency="strong",
                    variant="disabledbp" if disabled else "enabledbp", disable_backpressure=disabled)
         w.note += " Fixed offered throughput; the runner does not wait for a backlog threshold or measure recovery."
-        emit(w)
-    for shape, replicas in product(("ann", "bm25"), (1, 2, 4, 8)):
-        w = oneoff(34, "replica-" + shape, 100*M, base=shape, pinned=True, cache="hot",
+        write_file("oneoffs", w)
+    for replicas in (1, 2, 4, 8):
+        w = oneoff(34, "replica-ann", 100*M, base="ann", pinned=True, cache="hot",
                    variant=f"{replicas}replicas", qps=4000, concurrency=256)
         w.note += f" Configure exactly {replicas} replica(s); fixed offered load is not a saturation search."
-        emit(w)
-    for shape, shards, sel, c in product(("ann", "bm25"), (2, 4, 8, 32, 64), ("unfiltered", "sel1"), ("strong", "eventual")):
-        w = oneoff(35, "shard-" + shape, B, base=shape, shards=shards, pinned=True, selectivity=sel,
-                   consistency=c, cache="hot", qps=100)
-        emit(w)
-    indexing()
+        write_file("oneoffs", w)
+    for shards in (2, 8):
+        w = oneoff(35, "shard-ann", B, base="ann", shards=shards, pinned=True, cache="hot", qps=100)
+        write_file("oneoffs", w)
 
 
-def web_analytics(emit):
-    count = {"count": AGGS["count"]}
-    day = ["ts", "Gte", 43_200-1_440]
-    counter = ["counter_id", "Eq", 7]
-    shapes = (
-        (count, [], None, 0),
-        (count, [], counter, 0),
-        ({"sum": ["Sum", "resolution_width"], "avg": ["Avg", "resolution_width"]}, [], None, 0),
-        ({"min": ["Min", "ts"], "max": ["Max", "ts"]}, [], None, 0),
-        (count, ["region_id"], None, 10000),
-        (count, ["user_id"], None, 10000),
-        (count, ["os", "browser"], None, 10000),
-        (count, ["search_phrase"], ["search_phrase", "NotEq", ""], 10000),
-        (count, ["minute_bucket"], day, 10000),
-        ({"avg": ["Avg", "duration_ms"], "p99": ["ApproxPercentile", "duration_ms", 0.99]}, ["browser"], None, 10000),
-        (count, [], ["url", "Glob", "*google*"], 0),
-        (count, ["region_id"], ["url", "Regex", quoted(r"google\.com")], 10000),
-        (count, ["url"], and_filters(day, counter, ["is_refresh", "Eq", True]), 10000),
-        ({}, [], counter, 10),
-    )
-    for (i, (metrics, group, condition, k)), c, cache in product(
-            enumerate(shapes, 1), ("strong", "eventual"), ("cold", "warm")):
-        w = oneoff(26, "web-analytics", 100*M, k=k, consistency=c, cache=cache, variant=f"query{i:02}")
-        for name, cardinality in (("user_id", 10*M), ("counter_id", 1000), ("region_id", 10000),
-                                  ("os", 8), ("browser", 12), ("resolution_width", 3840), ("duration_ms", 5000)):
-            w.add(name, number(cardinality), "uint")
-        # Timestamps are minute ticks in this synthetic event stream.
-        w.row["ts"] = Raw("{{ $minute := number_between 0 43200 }}{{ $minute }}")
-        w.add("minute_bucket", Raw("{{ $minute }}"), "uint")
-        w.add("url", go('json (printf "https://%s/page/%d" (one_of "google.com" "example.com") (number_between 0 10000))'),
-              {"type": "string", "glob": True, "regex": True})
-        w.add("referer", go('json (one_of "" "https://example.com/")'), "string")
-        w.add("search_phrase", go('json (one_of "" "find an index" "vector search" "analytics")'), "string")
-        w.add("is_refresh", go("one_of true false"), "bool")
-        if metrics:
-            w.body = {"aggregate_by": metrics}
-            if group:
-                w.body.update(group_by=group, limit=k)
-        else:
-            w.ranked(["ts", "desc"])
-        w.filters = condition
-        emit(w)
+def web_analytics():
+    w = oneoff(26, "web-analytics", 100*M, k=10000, variant="query10")
+    for name, cardinality in (("user_id", 10*M), ("counter_id", 1000), ("region_id", 10000),
+                              ("os", 8), ("browser", 12), ("resolution_width", 3840), ("duration_ms", 5000)):
+        w.add(name, number(cardinality), "uint")
+    # Timestamps are minute ticks in this synthetic event stream.
+    w.row["ts"] = Raw("{{ $minute := number_between 0 43200 }}{{ $minute }}")
+    w.add("minute_bucket", Raw("{{ $minute }}"), "uint")
+    w.add("url", go('json (printf "https://%s/page/%d" (one_of "google.com" "example.com") (number_between 0 10000))'),
+          {"type": "string", "glob": True, "regex": True})
+    w.add("referer", go('json (one_of "" "https://example.com/")'), "string")
+    w.add("search_phrase", go('json (one_of "" "find an index" "vector search" "analytics")'), "string")
+    w.add("is_refresh", go("one_of true false"), "bool")
+    w.body = {"aggregate_by": {"avg": ["Avg", "duration_ms"], "p99": ["ApproxPercentile", "duration_ms", 0.99]},
+              "group_by": ["browser"], "limit": w.s.k}
+    write_file("oneoffs", w)
 
 
 def indexing():
@@ -614,22 +476,19 @@ def indexing():
         workload.pattern_text()
         filters(workload)
 
-    for (docs, shards), (dims, dtype) in product(((10*M, 1), (100*M, 1), (B, 2)),
-                                                ((768, "f16"), (1536, "f32"), (256, "i8"))):
-        w = index(37, "ann", docs, shards=shards, dims=dims, dtype=dtype, variant=f"{dims}d-{dtype}")
-        w.vector()
-        write_file("indexing", w)
-    for docs in (10*M, 100*M):
-        w = index(38, "bm25", docs)
-        w.text()
-        write_file("indexing", w)
+    w = index(37, "ann", 100*M, dims=768, variant="768d-f16")
+    w.vector()
+    write_file("indexing", w)
+    w = index(38, "bm25", 100*M)
+    w.text()
+    write_file("indexing", w)
     w = index(39, "filter-trigram-sparse", 100*M)
     w.configure("sparse")
     w.pattern_text(glob=True, filterable=True)
     filters(w)
     write_file("indexing", w)
     for row, shape, docs, ns, shards in ((40, "full-schema", 100*M, 1, 1),
-            (41, "sharded", B, 1, 2), (41, "sharded", B, 1, 8), (41, "sharded", B, 1, 32),
+            (41, "sharded", B, 1, 8),
             (42, "multitenant", 10*B, M, 1)):
         w = index(row, shape, docs, ns, shards=shards)
         full_schema(w)
@@ -642,6 +501,7 @@ generated = set()
 if __name__ == "__main__":
     core()
     oneoffs()
+    indexing()
     for path in ROOT.glob("*/*.toml"):
         if path not in generated and path.read_text(encoding="utf-8").startswith("# Generated by benchmarks/v3/generate.py;"):
             path.unlink()
