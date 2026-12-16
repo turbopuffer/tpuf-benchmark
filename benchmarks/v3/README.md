@@ -1,99 +1,61 @@
 # turbopuffer v3 benchmark suite
 
-Measure v3 price:performance across vector, text, filtered search, and analytics
-at customer-relevant scales. Each TOML is a fixed runner; none are enrolled in
-nightly. Use the emitted latency, throughput, and ingest reports together with
-billing/usage and deployment data collected separately.
+These 65 fixed TOMLs measure v3 price:performance across search, analytics,
+and indexing. Each runner targets something hard about its workload rather
+than repeating the same scaling sweeps for every query shape. The main scale
+axis is **documents in a single namespace**: 10M by default, with most runs
+at or below 100M total documents.
 
-| Group | Runners | Coverage |
+| Group | Runners | What varies |
 | --- | ---: | --- |
-| `scale` | 30 | Nine shapes at three reference points, plus 10B ANN/BM25 and 100B ANN |
-| `sweeps` | 36 | Selectivity, result limits, writes with both consistency levels, cache, and pinning at 10M docs |
-| `multitenant` | 8 | Uniform vs. Pareto traffic, cold cache, and 100 MB/s writes with both consistency levels for ANN and BM25 |
-| `variants` | 9 | BM25 input word counts 1/2/4/8, regex literal lengths, fuzzy edit distances 1/2 |
-| `oneoffs` | 16 | Filter correlation, signal boost, type-ahead, log search, ID lookup, group-by, web analytics, backpressure, replica and shard scaling |
-| `indexing` | 6 | Setup and wait-for-indexing for ANN, BM25, filter/trigram/sparse, full schema, sharded, and multitenant workloads |
-| **Total** | **105** | |
+| Dense ANN | 13 | Corpus size, pinning, large result sets, selective and anti-correlated filters, concurrent writes, and cache bypass |
+| Exact kNN | 2 | Match-all and 1% eligibility |
+| BM25 | 14 | Corpus size, pinning, 8/16/32-term inputs, large result sets, multi-field and business signals, prefix lookup, filtering, and concurrent writes |
+| Hybrid RRF | 3 | 10M/100M documents and candidate filtering in both retrieval legs |
+| Multitenant | 11 | Nine namespace-ladder runs plus high-load hybrid and cold first-touch hybrid |
+| Regex | 4 | Literal pruning, a pattern with no fixed literal, scale, and live filtered log search |
+| Fuzzy | 2 | One vs. two edits |
+| Lookups | 2 | Recent-items feed and ten-ID batch |
+| Analytics | 8 | Ungrouped aggregates, grouping cardinality/selectivity, and web analytics |
+| Writes and indexing | 6 | Per-namespace backpressure on/off, three 100M index builds, and tenant onboarding |
 
-## Grid and naming
+The ANN and BM25 ladders go from 10M and 100M unpinned to 1B, 10B, and
+100B pinned with 4, 32, and 256 shards respectively. The ANN billion-scale
+runs use the same synthetic 96d f16 cosine vectors. Both shapes also have a
+pinned 100M saturation probe; its fixed 100K QPS / 1,024 concurrency are offered
+load ceilings, not achieved rates. Check whether the client or server saturates
+and compare achieved throughput and latency.
 
-- **Scale:** 10M/100M/1B/10B/100B total docs, uniformly split over 1 or 1M
-  namespaces, at least 1K docs per namespace. Shards are assigned on creation:
-  1 through 100M docs per namespace, then 4/32/256 at 1B/10B/100B per namespace
-  (respectively). Provision an org with the appropriate sharding entitlement and
-  limits. Pinned is one namespace only: seed it, provision pinning in metadata,
-  wait for replicas, then run with the same namespace prefix and
-  `--if-nonempty=skip-upsert`.
-- **Queries:** dense ANN and exact kNN, sparse kNN, single-field BM25, ANN+BM25
-  RRF, regex, fuzzy, timestamp order-by, and aggregates. Ranked result limits
-  are 10/1K/10K (also each hybrid leg's limit); ungrouped aggregates don't have a
-  result-limit dimension and combine Count, Sum, Avg, Min, Max and p99
-  ApproxPercentile in a single request. A uniform uint bucket and `Lt` give nominal 0.1%, 1%,
-  10%, 50%, and 90% selectivity, in addition to unfiltered. Exact kNN needs a
-  predicate; its unfiltered case uses matching-all `id >= 0`. For regex/fuzzy,
-  the bucket is an additional predicate; selectivity is not the text hit rate.
-- **Data:** dense grid vectors are 1024d f16 cosine. Setup uses Wikipedia
-  embeddings through 100M rows where applicable and MS MARCO for hybrid through
-  10M; otherwise vectors are synthetic. At 10B/100B total, they are 96d random
-  f16. Text uses MS MARCO, Wikipedia, or synthetic documents. BM25 term variants
-  use a fixed vocabulary and `head_words` to avoid short corpus queries.
-- **Load:** strong/eventual; sustained uniform or Pareto namespace popularity
-  (`alpha = 1.16`, nominal 80/20, only with 1K+ namespaces). Cold bypasses the
-  cache and runs for 5m; warm requests cache warming and runs for 10m; hot also
-  waits for a 1.0 hit ratio and is excluded at 1M namespaces. Default offered
-  QPS/concurrency is 100/32 for one namespace and 5,000/512 for 1M namespaces,
-  independent of cache mode. Exact kNN and analytics cap load at
-  10/8 for expensive scans unless a one-off specifies a rate.
-- **Concurrent writes:** omitted for no writes; 1/10/100 decimal MB/s
-  across all namespaces otherwise. 100 MB/s requires 1K+ namespaces to stay
-  within the 32 MB/s per-namespace limit. The generator serializes 32
-  representative synthetic rows, includes the inter-row comma, rounds the mean
-  bytes up, and rounds `target_MBps * 1_000_000 / bytes_per_row` to integer WPS.
-  Each TOML records the calculation inputs. This is an offered rate, not a
-  measurement of request bytes or a throughput guarantee; compare against
-  `upserts.csv` bytes per elapsed second.
+The multitenant ladder keeps 10K documents per namespace across 1K, 100K, and
+1M namespaces for ANN, BM25, and hybrid. It tests price:performance under
+skewed tenant demand, not maximum aggregate write rate: separate tenant WALs
+make aggregate write load primarily a router-throughput measurement. Pareto
+alpha 1.16 approximates 80/20 popularity; report the observed split. The
+dedicated 80/20 hybrid case doubles the ladder's offered load. The first-touch
+hybrid case instead uses round robin after `--purge-cache` (no warming and
+no per-query bypass); at the default 10 minutes / 1K QPS it schedules at most
+600K requests for 1M tenants and does not revisit a tenant.
 
-The scale baseline is unfiltered, k10 where applicable, eventual, warm, no
-writes, and sustained for one namespace or power law otherwise. Every shape
-runs at 10M/1ns/unpinned, 1B/1ns/pinned, and 1B/1Mns/unpinned. The pinned
-10B and 100B runs test the large-namespace frontier separately.
+Regenerate with `python3 benchmarks/v3/generate.py` and discover with
+`go run ./cmd/tpufbench list benchmarks/v3/`. Filenames encode the workload,
+total document and namespace counts, shards, pinning, filter, result cap,
+consistency, cache, writes, traffic, and any special variant. Unless specified,
+queries run for 10 minutes, with k10 where applicable, eventual consistency,
+a warm cache, and no live writes. Most single-namespace queries offer 100 QPS
+at concurrency 32; exact kNN and analytics start at 10 QPS and concurrency 8.
+The cache-bypassed ANN run lasts five minutes. Setup-only runs report ingestion
+and time-to-indexed, not steady query or write throughput. All runners are
+excluded from nightly execution.
 
-The focused 10M sweeps cover selectivity and cache for ANN, BM25, and regex;
-larger result limits for ANN, exact kNN, and BM25; writes for ANN and BM25; and
-a pinned ANN comparison. The 1M-namespace sweeps reuse the ANN and BM25 power-law
-baselines. Each comparison changes one dimension, except that write rates run
-with both consistency levels. The catalog omits the full cross-product and
-uses representative one-offs rather than every planning-table variant.
+Pinned runners must be seeded, pinned via metadata, and run with the same
+namespace prefix and `--if-nonempty=skip-upsert` after replicas are ready.
+Write targets of 10 and 32 MB/s are approximated from representative serialized
+JSON row sizes and converted to documents/s; use reported bytes and elapsed
+time to verify achieved rates, and track errors and backlog separately.
 
-Names encode shape, total docs, namespace count, shard count, pinning, filter,
-k, consistency, cache, writes, traffic, and any shape-specific variant, e.g.
-`ann-10m-1ns-1sh-unpinned-unfiltered-k10-eventual-warm-nowrites-sustained`.
-`sel0p1` means 0.1%; `kn-a` means no result limit; `na` cache means setup only.
-
-Regenerate and validate from the repository root:
-
-```sh
-python3 benchmarks/v3/generate.py
-go run ./cmd/tpufbench list benchmarks/v3/
-go test ./pkg/bench -run TestV3TemplatesRenderJSON -v
-```
-
-The render test parses with the real datasource function maps and renders
-external-corpus templates with offline samples. It does not run queries against
-an API endpoint, verify matching cardinalities, or download entire datasets.
-
-## Not yet expressible / needs runner work
-
-- Pinning and replica readiness, saturation sweeps (parts of rows 34–35 and
-  row 36), burst/ramp/idle timing (parts of 17, and 32), cache-hint lead times
-  (30), exact tenant size tier allocation (31), and tenant onboarding (33).
-- Write-to-visible or indexed freshness and marker coordination (27);
-  mutation mixes with patch/delete (28); backlog gating and recovery (29).
-  There is no MB/s controller or reliable structured error/429 accounting.
-- The ANN target is **95% recall**, not measured or enforced by this runner.
-  Cost-only measurements and cost per million queries require external billing
-  data. Setup-only indexing reports end-to-end ingest and time to fully
-  indexed; custom batch sizes and shard-scaled writer schedules in rows 37–42
-  aren't TOML controls.
-- Index rebuild (43), branch/copy (44), client-network placement (45), and BYOC
-  provisioning (46) are outside this runner.
+The runner cannot schedule an idle-to-high-QPS burst against a single tenant,
+so that case is omitted. It also does not automate pinning, enforce the
+95% ANN recall target, control byte rates, measure freshness, reliably count
+errors including 429s, or calculate cost per million queries. Collect quality,
+billing, and overload measurements separately. Offline validation checks
+configuration and template rendering, not API acceptance or measured performance.

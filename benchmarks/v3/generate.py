@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Generate the v3 benchmark catalog (Python 3.10+, standard library only)."""
 
-from dataclasses import dataclass, replace
-from itertools import product
+from dataclasses import dataclass
 import json
 from math import ceil
 from pathlib import Path
@@ -12,12 +11,15 @@ import struct
 
 M = 1_000_000
 B = 1_000 * M
-SHAPES = ("ann", "knn", "sparse", "bm25", "hybrid", "regex", "fuzzy", "orderby", "aggregate")
-CUTOFF = {"unfiltered": None, "sel0p1": 1, "sel1": 10, "sel10": 100, "sel50": 500, "sel90": 900}
+CUTOFF = {"unfiltered": None, "sel0p1": 1, "sel1": 10, "sel10": 100}
 AGGS = {"count": ["Count"], "sum": ["Sum", "value"], "avg": ["Avg", "value"],
         "minimum": ["Min", "value"], "maximum": ["Max", "value"],
         "percentile": ["ApproxPercentile", "value", 0.99]}
-WORDS = "search result vector analytics ranking puffer engine object cloud storage text index query data network cache".split()
+WORDS = (
+    "search result vector analytics ranking puffer engine object cloud storage text index query data network cache "
+    "document catalog filter database system performance service customer content request event server memory model "
+    "stream cluster"
+).split()
 ROOT = Path(__file__).resolve().parent
 
 
@@ -63,7 +65,7 @@ def size_label(n):
 @dataclass(frozen=True)
 class Spec:
     shape: str
-    docs: int
+    docs: int = 10*M
     ns: int = 1
     pinned: bool = False
     selectivity: str = "unfiltered"
@@ -99,12 +101,6 @@ class Spec:
         )))
 
 
-def sparse(n):
-    # Disjoint groups avoid duplicate keys; every query dimension has possible hits.
-    return Raw("{" + ",".join('"d{{ number_between %d %d }}":0.25' % (i*64, (i+1)*64)
-                              for i in range(n)) + "}")
-
-
 def and_filters(*clauses):
     clauses = [c for c in clauses if c]
     return ["And", clauses] if len(clauses) > 1 else clauses[0] if clauses else None
@@ -125,6 +121,7 @@ class Workload:
         self.body = {}
         self.prefix = ""
         self.note = ""
+        self.why = ""
 
     def add(self, name, value, schema):
         self.row[name], self.schema[name] = value, schema
@@ -135,16 +132,19 @@ class Workload:
         self.add("vector", vector, {"type": f"[{d}]f16", "ann": True})
         return vector
 
-    def text(self, short=False):
+    def text(self, short=False, field="text"):
         vocab = 'one_of ' + " ".join(json.dumps(word) for word in WORDS)
         count = 8 if short else 297
         text = Raw('{{ $text := "" }}{{ range N ' + str(count) + ' }}'
                    '{{ $text = printf "%s%s " $text (' + vocab + ') }}{{ end }}{{ json $text }}')
-        self.add("text", text, {"type": "string", "full_text_search": True})
+        self.add(field, text, {"type": "string", "full_text_search": True})
 
     def pattern_text(self, field="message", glob=False, filterable=False):
+        variants = '"error service timeout" "clean request success"'
+        if self.s.shape == "fuzzy":
+            variants += ' "error service timout"'
         self.add(field, go('json (printf "%s %s %s" (string 80) '
-                           '(one_of "error service timeout" "clean request success") (string 94))'),
+                           f'(one_of {variants}) (string 94))'),
                  {"type": "string", "regex": True, "fuzzy": True, "glob": glob, "filterable": filterable})
 
     def ranked(self, rank):
@@ -178,12 +178,9 @@ class Workload:
                              "rerank_by": ["RRF"], "limit": s.k}
             else:
                 self.ranked(rank)
-        elif shape == "sparse":
-            self.add("sparse", sparse(100), {"type": "{}f16", "sparse_knn": {"distance_metric": "dot_product"}})
-            self.ranked(["sparse", "SparseKNN", sparse(30)])
         elif shape == "bm25":
             self.text()
-            if s.docs <= 10*M:
+            if s.docs <= 10*M and s.ns == 1:
                 self.source = self.query_source = "CohereMSMarco"
                 self.row["text"] = go("json (text)")
                 query = words(s.terms) if s.variant.startswith("terms") else go(f"json (head_words {s.terms} (full_text_query))")
@@ -193,8 +190,7 @@ class Workload:
         elif shape in ("regex", "fuzzy"):
             self.pattern_text()
             if shape == "regex":
-                pattern = {"shortliteral": "err", "noliteral": "^[a-z]+\\s+[a-z]+",
-                           }.get(s.variant, "error service timeout")
+                pattern = "^[a-z]+\\s+[a-z]+" if s.variant == "noliteral" else "error service timeout"
                 clause = ["message", "Regex", quoted(pattern)]
             else:
                 edit = 2 if s.variant.startswith("edit2") else 1
@@ -211,13 +207,12 @@ class Workload:
             raise ValueError(shape)
         return self
 
-    def write_body(self, backpressure=True):
+    def write_body(self, *, setup=False, disable_backpressure=False):
         body = {"upsert_rows": [go(".UpsertBatchPlaceholder")], "schema": self.schema,
-                "disable_backpressure": not backpressure}
+                "disable_backpressure": setup or disable_backpressure}
         if "vector" in self.schema:
             body["distance_metric"] = "cosine_distance"
-        # Explicitly configure setup; avoid introducing sharding on live writes.
-        if not backpressure or self.s.shard_count > 1:
+        if setup:
             body["sharding"] = {"num_shards": self.s.shard_count}
         return body
 
@@ -241,8 +236,6 @@ def estimated_row_bytes(workload, row):
             if key == "vector":
                 sample[key] = [float(format(struct.unpack("f", struct.pack("f", rng.random()))[0], ".8g"))
                                for _ in range(workload.s.dimensions)]
-            elif key == "sparse":
-                sample[key] = {f"d{i*64+32}": 0.25 for i in range(100)}
             elif isinstance(value, Raw):
                 if "number_between" in value:
                     numbers = value.split("number_between ", 1)[1].split()
@@ -277,8 +270,7 @@ def write_file(group, workload):
     indexing = s.cache == "na"
     assert s.docs % s.ns == 0 and s.docs // s.ns >= 1000
     assert not s.pinned or s.ns == 1
-    assert s.cache != "hot" or s.ns < M
-    assert s.writes != 100 or s.ns >= 1000
+    assert not s.writes or s.ns == 1
     assert s.traffic != "powerlaw" or s.ns >= 1000
     desc = f"v3 {s.shape}; {s.docs:,} total docs across {s.ns:,} namespaces; {s.shard_count} shard(s) per namespace."
     if "vector" in workload.schema:
@@ -301,24 +293,24 @@ def write_file(group, workload):
         row_bytes = estimated_row_bytes(workload, write_row)
         wps = round(s.writes * M / row_bytes)
         desc += f" Offered write target {s.writes} MB/s total: {wps} docs/s at {row_bytes} measured representative JSON bytes/row."
+    desc += "\nWhy: " + workload.why
     lines = [f"name = {json.dumps(s.name)}", f"namespaces = {s.ns}",
              f'duration = "{"5m" if s.cache == "cold" else "10m"}"', "nightly = false",
              f"description = {json.dumps(desc)}", "", "[setup]",
              f'datasource = "{workload.source}"', f"document_count = {s.docs:_}", "wait_for_indexing = true"]
-    if not indexing and s.cache in ("warm", "hot"):
+    if not indexing and s.cache == "warm":
         lines += ["warm_cache = true"]
-    if s.cache == "hot":
-        lines += ["wait_for_cache_hit_ratio = 1.0"]
     lines += [toml_template("document_template", encode(workload.row)),
-              toml_template("upsert_template", encode(workload.write_body(backpressure=False)))]
+              toml_template("upsert_template", encode(workload.write_body(setup=True)))]
     if not indexing:
         qps = s.qps or (100 if s.ns == 1 else 500 if s.ns == 1000 else 5000)
         concurrency = s.concurrency or (32 if s.ns == 1 else 128 if s.ns == 1000 else 512)
-        if s.shape.split("-")[0] in ("knn", "aggregate", "group", "web") and not s.qps:
+        if group in ("knn", "analytics"):
             qps, concurrency = min(qps, 10), min(concurrency, 8)
+        distribution = {"powerlaw": "pareto", "roundrobin": "round-robin", "sustained": "uniform"}[s.traffic]
         lines += ["", "[workload.query.measure]", f'datasource = "{workload.query_source}"',
                   f"qps = {qps}", f"concurrency = {concurrency}",
-                  f'query_distribution = "{"pareto" if s.traffic == "powerlaw" else "uniform"}"']
+                  f'query_distribution = "{distribution}"']
         if s.traffic == "powerlaw":
             lines += ["query_pareto_alpha = 1.16"]
         lines += [toml_template("template", workload.prefix + encode(workload.query_body()))]
@@ -326,7 +318,7 @@ def write_file(group, workload):
         lines += ["", "[workload.upsert.live]", 'datasource = "random"', f"wps = {wps}",
                   f"upsert_batch_size = {min(1000, max(1, wps//4))}", "concurrency = 16",
                   toml_template("document_template", encode(write_row)),
-                  toml_template("upsert_template", encode(workload.write_body(backpressure=not s.disable_backpressure)))]
+                  toml_template("upsert_template", encode(workload.write_body(disable_backpressure=s.disable_backpressure)))]
     path = ROOT / group / (s.name + ".toml")
     if path in generated:
         raise ValueError(f"duplicate runner: {path}")
@@ -335,173 +327,234 @@ def write_file(group, workload):
     generated.add(path)
 
 
-def core():
-    for shape in SHAPES:
-        for docs, ns, pinned in ((10*M, 1, False), (B, 1, True), (B, M, False)):
-            spec = Spec(shape, docs, ns, pinned, k=0 if shape == "aggregate" else 10,
-                        traffic="powerlaw" if ns == M else "sustained")
-            write_file("scale", Workload(spec).configure())
-    for shape, docs in (("ann", 10*B), ("bm25", 10*B), ("ann", 100*B)):
-        write_file("scale", Workload(Spec(shape, docs, pinned=True)).configure())
-
-    for shape in ("ann", "bm25", "regex"):
-        ref = Spec(shape, 10*M)
-        for selectivity in CUTOFF:
-            if selectivity != "unfiltered":
-                write_file("sweeps", Workload(replace(ref, selectivity=selectivity)).configure())
-        for cache in ("cold", "hot"):
-            write_file("sweeps", Workload(replace(ref, cache=cache)).configure())
-    for shape, k in product(("ann", "knn", "bm25"), (1000, 10000)):
-        write_file("sweeps", Workload(Spec(shape, 10*M, k=k)).configure())
-    for shape, writes, consistency in product(("ann", "bm25"), (1, 10), ("strong", "eventual")):
-        write_file("sweeps", Workload(Spec(shape, 10*M, writes=writes, consistency=consistency)).configure())
-    write_file("sweeps", Workload(Spec("ann", 10*M, pinned=True)).configure())
-
-    for shape in ("ann", "bm25"):
-        ref = Spec(shape, B, M, traffic="powerlaw")
-        for spec in (replace(ref, traffic="sustained"), replace(ref, cache="cold"),
-                     replace(ref, writes=100, consistency="strong"), replace(ref, writes=100)):
-            write_file("multitenant", Workload(spec).configure())
-
-    for terms in (1, 2, 4, 8):
-        write_file("variants", Workload(Spec("bm25", 10*M, terms=terms, variant=f"terms{terms}")).configure())
-    for variant in ("longliteral", "shortliteral", "noliteral"):
-        write_file("variants", Workload(Spec("regex", 10*M, variant=variant)).configure())
-    for edit in (1, 2):
-        write_file("variants", Workload(Spec("fuzzy", 10*M, variant=f"edit{edit}-len20")).configure())
-
-
-def oneoff(row, shape, docs=10*M, base=None, **opts):
-    workload = Workload(Spec(shape, docs, **opts))
+def runner(shape, why, *, base=None, note="", **options):
+    w = Workload(Spec(shape, **options))
     if base:
-        workload.configure(base)
-    workload.note = f"Planning table row {row}."
-    return workload
+        w.configure(base)
+    w.why = why
+    w.note = note
+    return w
 
 
-def oneoffs():
-    for correlation in ("correlated", "anticorrelated"):
-        w = oneoff(10, "ann-correlation", selectivity="sel10", variant=correlation)
-        w.vector()
-        # Opposite first-axis clusters with a shared component in the other dimensions.
-        w.row["vector"] = Raw('[{{ if lt $bucket 500 }}100{{ else }}-100{{ end }}'
-                              '{{ range N 1023 }},{{ number_between 0 2 }}{{ end }}]')
-        w.row["bucket"] = Raw('{{ $bucket := number_between 0 1000 }}{{ $bucket }}')
-        w.add("label", Raw("{{ if lt $bucket " + str(CUTOFF[w.s.selectivity]) + " }}1{{ else }}0{{ end }}"), "uint")
-        # Use the same label distribution while flipping the query's cluster.
-        w.ranked(["vector", "ANN", [100 if correlation == "correlated" else -100] + [0]*1023])
-        w.filters = ["label", "Eq", 1]
-        write_file("oneoffs", w)
+def configured(group, shape, why, **options):
+    write_file(group, runner(shape, why, base=shape, **options))
 
-    w = oneoff(16, "bm25-boost", variant="all")
+
+def large_search(shape):
+    search = "dense ANN" if shape == "ann" else "single-field BM25"
+    configured(shape, shape, f"Establishes the default one-namespace {search} reference.")
+    configured(shape, shape, f"Shows how {search} behaves at ten times the default corpus size without pinning.",
+               docs=100*M)
+    configured(shape, shape, f"Probes maximum achieved {search} throughput on a pinned 100M-document namespace.",
+               docs=100*M, pinned=True, qps=100_000, concurrency=1024, variant="maxqps",
+               note="High fixed offered load for saturation testing; report achieved QPS and latency, not the configured ceiling.")
+    for docs, why in (
+        (B, "Introduces pinned shard fan-out at billion-document scale."),
+        (10*B, "Tests the next order of magnitude in a single namespace, where shard fan-out can dominate tail latency."),
+        (100*B, "Probes the extreme single-namespace size where the slowest shard can dominate a query."),
+    ):
+        configured(shape, shape, why, docs=docs, pinned=True, dims=96 if shape == "ann" else 0)
+
+
+def ann():
+    large_search("ann")
+    for k, why in (
+        (1000, "Measures the added candidate and response work for retrieval feeding a downstream reranker."),
+        (10000, "Stresses the largest requested ANN result set, beyond ordinary interactive search."),
+    ):
+        configured("ann", "ann", why, k=k)
+    for sel, why in (
+        ("sel0p1", "Stresses retrieval when almost all nearest-neighbor candidates are ineligible."),
+        ("sel10", "Shows the cost of a common moderate filter against the unfiltered ANN reference."),
+    ):
+        configured("ann", "ann", why, selectivity=sel)
+    w = runner("ann", "Tests when the nearest cluster contains no eligible items, a harder case than a random filter.",
+               selectivity="sel1", variant="anticorrelated")
+    w.vector()
+    w.row["bucket"] = Raw("{{ $bucket := number_between 0 1000 }}{{ $bucket }}")
+    w.row["vector"] = Raw('[{{ if lt $bucket 500 }}100{{ else }}-100{{ end }}'
+                          '{{ range N 1023 }},{{ number_between 0 2 }}{{ end }}]')
+    w.add("label", Raw("{{ if lt $bucket 10 }}1{{ else }}0{{ end }}"), "uint")
+    w.ranked(["vector", "ANN", [-100] + [0]*1023])
+    w.filters = ["label", "Eq", 1]
+    write_file("ann", w)
+    configured("ann", "ann", "Measures strong ANN reads while the same namespace ingests a sustained write load.",
+               writes=10, consistency="strong")
+    configured("ann", "ann", "Exposes storage-read cost by comparing cache-bypassed ANN with the warm reference.",
+               cache="cold")
+
+
+def bm25():
+    large_search("bm25")
+    for terms, why in (
+        (8, "Measures a longer keyword query on the same corpus as the default BM25 reference."),
+        (16, "Tests how additional postings lists affect ranking beyond the eight-term query."),
+        (32, "Stresses long natural-language-sized queries with 32 distinct input terms."),
+    ):
+        configured("bm25", "bm25", why, terms=terms, variant=f"terms{terms}")
+    configured("bm25", "bm25", "Tests the extra ranking and result work required to feed a downstream reranker.", k=1000)
+    w = runner("bm25", "Represents application ranking that mixes field relevance with business signals.",
+               variant="multifield-boost")
+    w.text(short=True, field="title")
     w.text()
     w.add("stock", go("one_of true false"), "bool")
     w.ranked(["Sum", [
+        ["Product", 2, ["title", "BM25", words(2)]],
         ["text", "BM25", words(2)],
         ["Saturate", ["Attribute", "value"], {"midpoint": 100}],
         ["Decay", ["Dist", ["Attribute", "ts"], 2_592_000], {"midpoint": 86_400}],
         ["Product", 2, ["stock", "Eq", True]],
     ]])
-    write_file("oneoffs", w)
-
-    w = oneoff(17, "bm25-prefix", variant="prefix3")
+    write_file("bm25", w)
+    w = runner("bm25", "Represents autocomplete, where the final token is a prefix rather than a whole word.",
+               variant="prefix3")
     w.text(short=True)
     w.ranked(["text", "BM25", "sea", {"last_as_prefix": True}])
-    write_file("oneoffs", w)
+    write_file("bm25", w)
+    configured("bm25", "bm25", "Shows how a selective eligibility filter changes lexical ranking work.", selectivity="sel1")
+    configured("bm25", "bm25", "Measures strong lexical reads while upserts change the same namespace's indexed text.",
+               writes=10, consistency="strong")
 
-    w = oneoff(20, "log-search", 100*M, base="regex", k=100, writes=10, consistency="strong",
-               variant="window86400s-service1pct")
+
+def hybrid_and_tenants():
+    configured("hybrid", "hybrid", "Measures candidate retrieval and fusion using paired passage and query embeddings.")
+    configured("hybrid", "hybrid", "Checks that two-leg retrieval and fusion remain practical at a larger single-namespace size.",
+               docs=100*M)
+    configured("hybrid", "hybrid", "Shows the cost of enforcing the same eligibility constraint before fusion in both legs.",
+               selectivity="sel10")
+
+    for shape, why in (
+        ("ann", "dense retrieval"),
+        ("bm25", "lexical retrieval"),
+        ("hybrid", "two-leg retrieval and fusion"),
+    ):
+        for ns in (1000, 100_000, M):
+            note = "Nominal 80/20 tenant popularity; measure the observed traffic split."
+            configured("multitenant", shape,
+                       f"Measures {why} price:performance over {size_label(ns).upper()} tenants with skewed demand and constant per-tenant size.",
+                       docs=ns*10_000, ns=ns, dims=96 if shape != "bm25" else 0, traffic="powerlaw",
+                       qps=5000, concurrency=512, note=note)
+    configured("multitenant", "hybrid",
+               "Stress-tests the million-tenant popularity profile at twice the offered load of the namespace ladder.",
+               docs=10*B, ns=M, dims=96, traffic="powerlaw", qps=10_000, concurrency=1024, variant="8020-highload",
+               note="Nominal 80/20 tenant popularity; measure the observed traffic split.")
+    configured("multitenant", "hybrid",
+               "Samples first-query latency across the long tail without revisiting a tenant during the default run.",
+               docs=10*B, ns=M, dims=96, cache="firsttouch", traffic="roundrobin", qps=1000, concurrency=512,
+               note="Run with --purge-cache after indexing, without --warm-cache, and keep the default duration to avoid revisits.")
+
+
+def text_patterns_and_lookups():
+    configured("regex", "regex", "Establishes the fast path with a long fixed literal available for indexed pruning.",
+               variant="longliteral")
+    configured("regex", "regex", "Exposes pattern-evaluation cost when there is no fixed literal for index pruning.",
+               variant="noliteral")
+    configured("regex", "regex", "Tests long-literal search on a ten-times-larger text corpus.", docs=100*M,
+               variant="longliteral")
+    w = runner("log-search", "Models live log investigation with combined predicates and concurrent ingest.",
+               base="regex", docs=100*M, writes=10, consistency="strong", variant="window24h-service1pct")
     w.add("service", number(100), "uint")
     w.filters = and_filters(w.filters, ["service", "Eq", 7], ["ts", "Gte", 2_592_000 - 86_400])
     w.ranked(["ts", "desc"])
-    write_file("oneoffs", w)
+    write_file("regex", w)
 
-    w = oneoff(23, "id-lookup", 100*M, k=10, consistency="strong")
+    configured("fuzzy", "fuzzy", "Provides a single-typo reference using the same text and query as the two-edit case.",
+               variant="edit1")
+    configured("fuzzy", "fuzzy", "Shows how a larger edit budget affects candidate generation and verification.",
+               variant="edit2")
+
+    configured("lookups", "orderby", "Models a filtered recent-items feed without relevance scoring.",
+               docs=100*M, selectivity="sel10")
+    w = runner("id-lookup", "Provides a direct-record retrieval reference separate from ranked search.",
+               docs=100*M)
     w.filters = ["id", "In", Raw("[{{ id }}{{ range N 9 }},{{ id }}{{ end }}]")]
     w.ranked(["id", "asc"])
     w.body["include_attributes"] = True
-    write_file("oneoffs", w)
+    write_file("lookups", w)
 
-    w = oneoff(25, "group-by", 100*M, selectivity="sel10", k=10000, variant="key1000")
-    w.add("key", number(1000), "uint")
-    w.add("tags", [number(1000), number(1000, 500)], "[]uint")
-    w.body = {"aggregate_by": {f: AGGS[f] for f in ("count", "sum", "avg")}, "group_by": ["key"], "limit": w.s.k}
-    write_file("oneoffs", w)
-    web_analytics()
 
+def analytics():
+    for docs, why in (
+        (10*M, "Establishes the ungrouped analytics scan baseline for the default namespace size."),
+        (100*M, "Shows how ungrouped scan cost grows without changing the aggregate expressions."),
+    ):
+        configured("analytics", "aggregate", why, docs=docs, k=0)
+    for keys, sel, why in (
+        (10, "unfiltered", "Measures grouping overhead when the group state is small."),
+        (M, "unfiltered", "Stresses high-cardinality group state while capping response size at 10K groups."),
+        (M, "sel10", "Shows whether filtering before high-cardinality grouping reduces work enough to offset predicate cost."),
+    ):
+        w = runner("group-by", why, docs=100*M, selectivity=sel, k=10000, variant=f"keys{size_label(keys)}")
+        w.add("key", number(keys), "uint")
+        w.body = {"aggregate_by": {f: AGGS[f] for f in ("count", "sum", "avg")}, "group_by": ["key"], "limit": w.s.k}
+        write_file("analytics", w)
+
+    for variant, k, why in (
+        ("minute-series", 10000, "Models a one-day time series that groups matching events into minute buckets."),
+        ("url-regex-count", 0, "Measures combining URL pattern matching with a count rather than retrieving rows."),
+        ("browser-p99", 10000, "Measures tail-percentile calculation per group rather than simple scalar accumulators."),
+    ):
+        w = runner("web-analytics", why, docs=100*M, k=k, variant=variant)
+        w.add("browser", number(12), "uint")
+        w.add("duration_ms", number(5000), "uint")
+        w.add("minute_bucket", number(43200), "uint")
+        w.add("url", go('json (printf "https://%s/page/%d" (one_of "google.com" "example.com") (number_between 0 10000))'),
+              {"type": "string", "regex": True})
+        if variant == "minute-series":
+            w.filters = ["minute_bucket", "Gte", 43200 - 1440]
+            w.body = {"aggregate_by": {"count": AGGS["count"]}, "group_by": ["minute_bucket"], "limit": k}
+        elif variant == "url-regex-count":
+            w.filters = ["url", "Regex", quoted(r"google\.com")]
+            w.body = {"aggregate_by": {"count": AGGS["count"]}}
+        else:
+            w.body = {"aggregate_by": {"p99": ["ApproxPercentile", "duration_ms", 0.99]},
+                      "group_by": ["browser"], "limit": k}
+        write_file("analytics", w)
+
+
+def write_and_index():
     for disabled in (False, True):
-        w = oneoff(29, "backpressure-ann", base="ann", selectivity="sel10", writes=32, consistency="strong",
-                   variant="disabledbp" if disabled else "enabledbp", disable_backpressure=disabled)
-        w.note += " Fixed offered throughput; the runner does not wait for a backlog threshold or measure recovery."
-        write_file("oneoffs", w)
-    for replicas in (1, 2, 4, 8):
-        w = oneoff(34, "replica-ann", 100*M, base="ann", pinned=True, cache="hot",
-                   variant=f"{replicas}replicas", qps=4000, concurrency=256)
-        w.note += f" Configure exactly {replicas} replica(s); fixed offered load is not a saturation search."
-        write_file("oneoffs", w)
-    for shards in (2, 8):
-        w = oneoff(35, "shard-ann", B, base="ann", shards=shards, pinned=True, cache="hot", qps=100)
-        write_file("oneoffs", w)
+        why = ("Shows how admitting writes without backpressure affects reads at the same offered load."
+               if disabled else "Provides the production backpressure reference at the same per-namespace write target.")
+        w = runner("backpressure-ann", why, base="ann", writes=32,
+                   consistency="strong", variant="bp-off" if disabled else "bp-on", disable_backpressure=disabled,
+                   note="Fixed offered rate; does not stop at a backlog threshold or measure recovery.")
+        write_file("writes-indexing", w)
 
-
-def web_analytics():
-    w = oneoff(26, "web-analytics", 100*M, k=10000, variant="query10")
-    for name, cardinality in (("user_id", 10*M), ("counter_id", 1000), ("region_id", 10000),
-                              ("os", 8), ("browser", 12), ("resolution_width", 3840), ("duration_ms", 5000)):
-        w.add(name, number(cardinality), "uint")
-    # Timestamps are minute ticks in this synthetic event stream.
-    w.row["ts"] = Raw("{{ $minute := number_between 0 43200 }}{{ $minute }}")
-    w.add("minute_bucket", Raw("{{ $minute }}"), "uint")
-    w.add("url", go('json (printf "https://%s/page/%d" (one_of "google.com" "example.com") (number_between 0 10000))'),
-          {"type": "string", "glob": True, "regex": True})
-    w.add("referer", go('json (one_of "" "https://example.com/")'), "string")
-    w.add("search_phrase", go('json (one_of "" "find an index" "vector search" "analytics")'), "string")
-    w.add("is_refresh", go("one_of true false"), "bool")
-    w.body = {"aggregate_by": {"avg": ["Avg", "duration_ms"], "p99": ["ApproxPercentile", "duration_ms", 0.99]},
-              "group_by": ["browser"], "limit": w.s.k}
-    write_file("oneoffs", w)
-
-
-def indexing():
-    def index(row, shape, docs, ns=1, **options):
-        return oneoff(row, "index-" + shape, docs, ns=ns, cache="na", k=0, **options)
-
-    def filters(workload):
-        for i in range(10):
-            workload.add(f"filter{i}", number(1000), "uint")
-
-    def full_schema(workload):
-        workload.vector()
-        workload.text()
-        workload.pattern_text()
-        filters(workload)
-
-    w = index(37, "ann", 100*M, dims=768, variant="768d-f16")
-    w.vector()
-    write_file("indexing", w)
-    w = index(38, "bm25", 100*M)
-    w.text()
-    write_file("indexing", w)
-    w = index(39, "filter-trigram-sparse", 100*M)
-    w.configure("sparse")
-    w.pattern_text(glob=True, filterable=True)
-    filters(w)
-    write_file("indexing", w)
-    for row, shape, docs, ns, shards in ((40, "full-schema", 100*M, 1, 1),
-            (41, "sharded", B, 1, 8),
-            (42, "multitenant", 10*B, M, 1)):
-        w = index(row, shape, docs, ns, shards=shards)
-        full_schema(w)
-        write_file("indexing", w)
+    for shape, docs, ns, why in (
+        ("ann", 100*M, 1, "Separates dense ANN build time from serving and secondary-index work."),
+        ("bm25", 100*M, 1, "Separates text index build time from serving and vector index work."),
+        ("full-schema", 100*M, 1, "Measures the combined cost of building the indexes a mixed-search application needs."),
+        ("onboarding", 100*M, 100_000, "Measures provisioning and indexing many small namespaces rather than one large index."),
+    ):
+        w = runner("index-" + shape, why, docs=docs, ns=ns, cache="na", k=0)
+        if shape in ("ann", "bm25"):
+            for attribute in ("bucket", "value", "ts"):
+                del w.row[attribute]
+                del w.schema[attribute]
+        if shape != "bm25":
+            w.vector()
+        if shape != "ann":
+            w.text()
+        if shape in ("full-schema", "onboarding"):
+            w.pattern_text()
+            for i in range(10):
+                w.add(f"filter{i}", number(1000), "uint")
+        write_file("writes-indexing", w)
 
 
 generated = set()
 
 
 if __name__ == "__main__":
-    core()
-    oneoffs()
-    indexing()
+    ann()
+    configured("knn", "knn", "Provides an exact dense search latency reference without an eligibility restriction.")
+    configured("knn", "knn", "Measures how a selective filter reduces work for exact nearest-neighbor search.", selectivity="sel1")
+    bm25()
+    hybrid_and_tenants()
+    text_patterns_and_lookups()
+    analytics()
+    write_and_index()
     for path in ROOT.glob("*/*.toml"):
         if path not in generated and path.read_text(encoding="utf-8").startswith("# Generated by benchmarks/v3/generate.py;"):
             path.unlink()

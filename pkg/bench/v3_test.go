@@ -33,9 +33,10 @@ func TestV3TemplatesRenderJSON(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("finding v3 definitions: %d files, %v", len(files), err)
 	}
-	if len(files) < 95 || len(files) > 110 {
-		t.Fatalf("expected roughly 100 essential v3 runners, found %d", len(files))
+	if len(files) != 65 {
+		t.Fatalf("expected 65 bespoke v3 runners, found %d", len(files))
 	}
+	configs := make(map[string]string, len(files))
 	ctx := context.Background()
 	cfg := datasource.Config{Seed: 1, VectorDimensions: 1024}
 	rendered := 0
@@ -45,6 +46,26 @@ func TestV3TemplatesRenderJSON(t *testing.T) {
 		if err != nil || len(md.Undecoded()) > 0 {
 			t.Fatalf("%s: invalid TOML: %v; unused keys: %v", path, err, md.Undecoded())
 		}
+		// Pinning is external to the TOML, so otherwise equal pinned and unpinned runs are distinct.
+		pinned := strings.Contains(raw.Name, "-pinned-")
+		config := make(map[string]any)
+		if _, err := toml.DecodeFile(path, &config); err != nil {
+			t.Fatalf("%s: decoding configuration: %v", path, err)
+		}
+		delete(config, "name")
+		delete(config, "description")
+		body, err := json.Marshal(config)
+		if err != nil {
+			t.Fatalf("%s: encoding configuration: %v", path, err)
+		}
+		key := string(body)
+		if pinned {
+			key += "-pinned"
+		}
+		if previous, exists := configs[key]; exists {
+			t.Fatalf("%s duplicates %s", path, previous)
+		}
+		configs[key] = path
 		d, err := ParseDefinition(path)
 		if err != nil {
 			t.Fatalf("%s: %v", path, err)
