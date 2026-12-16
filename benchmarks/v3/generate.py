@@ -265,7 +265,7 @@ def toml_template(name, text):
     return f"{name} = '''\n{text}\n'''"
 
 
-def write_file(group, workload):
+def write_file(group, workload, *, burst_qps=0):
     s = workload.s
     indexing = s.cache == "na"
     assert s.docs % s.ns == 0 and s.docs // s.ns >= 1000
@@ -308,12 +308,16 @@ def write_file(group, workload):
         if group in ("knn", "analytics"):
             qps, concurrency = min(qps, 10), min(concurrency, 8)
         distribution = {"powerlaw": "pareto", "roundrobin": "round-robin", "sustained": "uniform"}[s.traffic]
-        lines += ["", "[workload.query.measure]", f'datasource = "{workload.query_source}"',
-                  f"qps = {qps}", f"concurrency = {concurrency}",
-                  f'query_distribution = "{distribution}"']
-        if s.traffic == "powerlaw":
-            lines += ["query_pareto_alpha = 1.16"]
-        lines += [toml_template("template", workload.prefix + encode(workload.query_body()))]
+        template = toml_template("template", workload.prefix + encode(workload.query_body()))
+        def query(name, qps, concurrency, distribution, *options):
+            lines.extend(["", f"[workload.query.{name}]", f'datasource = "{workload.query_source}"',
+                          f"qps = {qps}", f"concurrency = {concurrency}",
+                          f'query_distribution = "{distribution}"', *options, template])
+        pareto = ["query_pareto_alpha = 1.16"] if distribution == "pareto" else []
+        query("measure", qps, concurrency, distribution, *pareto)
+        if burst_qps:
+            assert s.ns == M and s.cache == "firsttouch" and s.traffic == "powerlaw"
+            query("burst", burst_qps, 128, "uniform", "active_namespace_pct = 0.0000015")
     if write_row is not None:
         lines += ["", "[workload.upsert.live]", 'datasource = "random"', f"wps = {wps}",
                   f"upsert_batch_size = {min(1000, max(1, wps//4))}", "concurrency = 16",
@@ -442,6 +446,11 @@ def hybrid_and_tenants():
                "Samples first-query latency across the long tail without revisiting a tenant during the default run.",
                docs=10*B, ns=M, dims=96, cache="firsttouch", traffic="roundrobin", qps=1000, concurrency=512,
                note="Run with --purge-cache after indexing, without --warm-cache, and keep the default duration to avoid revisits.")
+    w = runner("hybrid", "Shows how a cold tenant warms under sudden concentrated demand and how it affects neighboring tenants.",
+               base="hybrid", docs=10*B, ns=M, dims=96, cache="firsttouch", traffic="powerlaw",
+               qps=5000, concurrency=512, variant="single-tenant-burst",
+               note="Run with --purge-cache and without --warm-cache. Burst load targets one randomly selected tenant from the start.")
+    write_file("multitenant", w, burst_qps=1500)
 
 
 def text_patterns_and_lookups():

@@ -1,6 +1,6 @@
 # turbopuffer v3 benchmark suite
 
-These 65 fixed TOMLs measure v3 price:performance across search, analytics,
+These 66 fixed TOMLs measure v3 price:performance across search, analytics,
 and indexing. Each runner targets something hard about its workload rather
 than repeating the same scaling sweeps for every query shape. The main scale
 axis is **documents in a single namespace**: 10M by default, with most runs
@@ -12,7 +12,7 @@ at or below 100M total documents.
 | Exact kNN | 2 | Match-all and 1% eligibility |
 | BM25 | 14 | Corpus size, pinning, 8/16/32-term inputs, large result sets, multi-field and business signals, prefix lookup, filtering, and concurrent writes |
 | Hybrid RRF | 3 | 10M/100M documents and candidate filtering in both retrieval legs |
-| Multitenant | 11 | Nine namespace-ladder runs plus high-load hybrid and cold first-touch hybrid |
+| Multitenant | 12 | Nine namespace-ladder runs plus high-load hybrid, cold first-touch hybrid, and a single-tenant burst approximation |
 | Regex | 4 | Literal pruning, a pattern with no fixed literal, scale, and live filtered log search |
 | Fuzzy | 2 | One vs. two edits |
 | Lookups | 2 | Recent-items feed and ten-ID batch |
@@ -36,6 +36,24 @@ hybrid case instead uses round robin after `--purge-cache` (no warming and
 no per-query bypass); at the default 10 minutes / 1K QPS it schedules at most
 600K requests for 1M tenants and does not revisit a tenant.
 
+For the single-tenant burst approximation, run with `--purge-cache` and
+without `--warm-cache`. This purges **all** namespaces, not just the burst
+tenant; cache use is enabled so it can warm naturally. Start with all 1M
+namespaces populated. The `measure` workload offers 5K QPS across all tenants
+with Pareto popularity, while `burst` offers 1.5K QPS to a single tenant for the
+whole run. The scheduler shuffles the nonempty namespaces once per workload
+and truncates the active count: `int(1,000,000 × 0.0000015) = 1`. The burst
+tenant is random, fixed for the run, and can also receive background queries.
+Both loads start together; this is not an idle-to-burst schedule or a
+warm-background control.
+
+For first-minute cache warm-up and latency, sample the per-workload metrics
+during that minute; the CSV identifies the burst tenant but has no timestamps.
+Compare background throughput and latency with the same 1M-tenant hybrid
+ladder run started with `--purge-cache` and setup warming disabled in a local
+copy. Use service metrics for 429s; the benchmark logs terminal query errors
+but does not count all throttled or retried requests.
+
 Regenerate with `python3 benchmarks/v3/generate.py` and discover with
 `go run ./cmd/tpufbench list benchmarks/v3/`. Filenames encode the workload,
 total document and namespace counts, shards, pinning, filter, result cap,
@@ -53,9 +71,8 @@ Write targets of 10 and 32 MB/s are approximated from representative serialized
 JSON row sizes and converted to documents/s; use reported bytes and elapsed
 time to verify achieved rates, and track errors and backlog separately.
 
-The runner cannot schedule an idle-to-high-QPS burst against a single tenant,
-so that case is omitted. It also does not automate pinning, enforce the
-95% ANN recall target, control byte rates, measure freshness, reliably count
+The runner does not automate pinning, enforce the 95% ANN recall target,
+control byte rates, measure freshness, reliably count
 errors including 429s, or calculate cost per million queries. Collect quality,
 billing, and overload measurements separately. Offline validation checks
 configuration and template rendering, not API acceptance or measured performance.

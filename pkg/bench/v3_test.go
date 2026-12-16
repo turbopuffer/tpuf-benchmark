@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
 	"text/template"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/turbopuffer/tpuf-benchmark/pkg/datasource"
+	"github.com/turbopuffer/tpuf-benchmark/pkg/output"
 )
 
 type v3TestQuery struct{}
@@ -33,8 +36,8 @@ func TestV3TemplatesRenderJSON(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("finding v3 definitions: %d files, %v", len(files), err)
 	}
-	if len(files) != 65 {
-		t.Fatalf("expected 65 bespoke v3 runners, found %d", len(files))
+	if len(files) != 66 {
+		t.Fatalf("expected 66 bespoke v3 runners, found %d", len(files))
 	}
 	configs := make(map[string]string, len(files))
 	ctx := context.Background()
@@ -108,4 +111,47 @@ func TestV3TemplatesRenderJSON(t *testing.T) {
 		}
 	}
 	t.Logf("rendered %d JSON templates from %d v3 runners", rendered, len(files))
+}
+
+func TestV3SingleTenantBurst(t *testing.T) {
+	const path = "../../benchmarks/v3/multitenant/hybrid-10b-1mns-1sh-unpinned-unfiltered-k10-eventual-firsttouch-nowrites-powerlaw-single-tenant-burst.toml"
+	d, err := ParseDefinition(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Namespaces != 1_000_000 || d.Setup.DocumentCount != d.Namespaces*10_000 ||
+		d.Sequential || d.Setup.WarmCache || d.Setup.WaitForCacheHitRatio != 0 {
+		t.Fatal("expected concurrent loads without prewarming on 1M namespaces of 10K documents each")
+	}
+	background, burst := d.Workloads.Query["measure"], d.Workloads.Query["burst"]
+	if len(d.Workloads.Query) != 2 || background == nil || burst == nil ||
+		background.QueryDistribution != "pareto" || background.ActiveNamespacePct != 1 ||
+		background.QPS != 5000 || burst.QPS != 1500 || burst.QueryDistribution != "uniform" {
+		t.Fatal("expected 5000 QPS of Pareto background traffic and 1500 QPS of uniform burst traffic")
+	}
+	sizes := make([]int, d.Namespaces)
+	for i := range sizes {
+		sizes[i] = 10_000
+	}
+	if got := int(float64(len(sizes)) * burst.ActiveNamespacePct); got != 1 {
+		t.Fatalf("burst selects %d namespaces, want 1", got)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	load, err := generateQueryLoad(ctx, sizes, burst, output.NewLogger(io.Discard).Task("burst", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := -1
+	for range 8 {
+		idx, ok := <-load
+		if !ok || idx < 0 || idx >= len(sizes) {
+			t.Fatal("expected a valid namespace from the burst scheduler")
+		}
+		if first == -1 {
+			first = idx
+		} else if idx != first {
+			t.Fatalf("burst switched from namespace %d to %d", first, idx)
+		}
+	}
 }
