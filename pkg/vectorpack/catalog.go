@@ -77,8 +77,8 @@ var wiki = []shard{
 	{"enwiki-2026-07-01-p10p1400054/vecs_gpu2.npy", 927744, "0fb7c6734e0d3b51c96aa69b8c55a208825241e912bb023c53cc506101ec7c56"},
 }
 
-// Supported covers the unmodified half-precision vectors and their
-// Matryoshka prefix, optionally quantized per vector for cosine distance.
+// Supported covers full 1024D vectors and a 512D prefix, optionally
+// quantized per vector. Only the Qwen source was trained for truncation.
 func Supported(dim int, kind string) bool {
 	return (dim == 512 || dim == 1024) && (kind == "i8" || kind == "f16")
 }
@@ -92,6 +92,8 @@ type Corpus struct {
 
 func Lookup(id string) (Corpus, bool) {
 	switch id {
+	case MSMarcoID:
+		return Corpus{msDataset, msRevision, msMarco}, true
 	case WikiID:
 		return Corpus{wikiDataset, wikiRevision, wiki}, true
 	default:
@@ -125,7 +127,7 @@ func (c Corpus) required(docs int) []shard {
 func (c Corpus) Bytes(docs int) int64 {
 	var n int64
 	for _, s := range c.required(docs) {
-		n += int64(header + s.rows*rowBytes)
+		n += int64(header) + int64(s.rows)*rowBytes
 	}
 	return n
 }

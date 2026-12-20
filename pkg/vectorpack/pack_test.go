@@ -73,7 +73,7 @@ func TestVerifiedCache(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := Pack{shards: []shard{s}, files: []*os.File{f}, docs: 1, dim: 512}
+		p := Pack{corpus: Corpus{shards: []shard{s}}, files: []*os.File{f}, docs: 1, dim: 512}
 		v, err := p.Vector(0)
 		if err != nil || len(v) != 512 || v[0] != 1 {
 			t.Fatal(err)

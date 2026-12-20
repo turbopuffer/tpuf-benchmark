@@ -19,7 +19,7 @@ type Fetch func(context.Context, string) (io.ReadCloser, error)
 // Pack supports concurrent random access without holding the corpus in RAM.
 type Pack struct {
 	files     []*os.File
-	shards    []shard
+	corpus    Corpus
 	docs, dim int
 	quantize  bool
 }
@@ -33,7 +33,7 @@ func (c Corpus) Open(ctx context.Context, dir string, docs, dim int, kind string
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	p := &Pack{shards: shards, docs: docs, dim: dim, quantize: kind == "i8"}
+	p := &Pack{corpus: c, docs: docs, dim: dim, quantize: kind == "i8"}
 	base := "https://huggingface.co/datasets/" + c.Dataset + "/resolve/" + c.Revision + "/"
 	for _, s := range shards {
 		f, err := s.open(ctx, dir, base, fetch)
@@ -108,7 +108,7 @@ func (c checkedReader) Read(b []byte) (int, error) {
 }
 
 func (s shard) verify(ctx context.Context, r io.Reader, w io.Writer) error {
-	size := int64(header + s.rows*rowBytes)
+	size := int64(header) + int64(s.rows)*rowBytes
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(w, h), io.LimitReader(checkedReader{ctx, r}, size+1))
 	if err != nil {
@@ -126,18 +126,27 @@ func Document(id int) int          { return 2*bank + id - 1 }
 func Query(seq int) int            { return bank + seq%bank }
 func Probe(family, sample int) int { return family*512 + sample }
 
+// locate maps a validated logical row to its file and byte offset.
+func (c Corpus) locate(row int) (int, int64) {
+	if c.Dataset == msDataset {
+		row = msMarcoRow(row)
+	}
+	i := 0
+	for row >= c.shards[i].rows {
+		row -= c.shards[i].rows
+		i++
+	}
+	return i, int64(header) + int64(row)*rowBytes
+}
+
 // Vector returns a fresh slice suitable for a cosine-distance API request.
 func (p *Pack) Vector(row int) ([]float32, error) {
 	if row < 0 || row >= Document(p.docs+1) {
 		return nil, errors.New("vector index out of bounds")
 	}
-	i := 0
-	for row >= p.shards[i].rows {
-		row -= p.shards[i].rows
-		i++
-	}
+	i, offset := p.corpus.locate(row)
 	var buf [rowBytes]byte
-	if _, err := p.files[i].ReadAt(buf[:2*p.dim], int64(header+row*rowBytes)); err != nil {
+	if _, err := p.files[i].ReadAt(buf[:2*p.dim], offset); err != nil {
 		return nil, err
 	}
 	return decode(buf[:2*p.dim], p.quantize)
