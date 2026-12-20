@@ -34,14 +34,17 @@ type Summary struct {
 // Step summarizes one offered query rate, including updates and missed arrivals.
 type Step struct {
 	// Keep the private measurement window for matching server-side utilization.
-	StartedMS     int64     `json:"started_unix_ms,omitempty"`
-	QPS           int       `json:"offered_qps"`
-	Achieved      float64   `json:"successful_qps"`
-	Seconds       float64   `json:"elapsed_seconds"`
-	SearchSeconds float64   `json:"search_elapsed_seconds,omitempty"`
-	All           Summary   `json:"reads"`
-	Families      []Summary `json:"families"`
-	Writes        Summary   `json:"updates"`
+	StartedMS     int64   `json:"started_unix_ms,omitempty"`
+	QPS           int     `json:"offered_qps"`
+	Achieved      float64 `json:"successful_qps"`
+	Seconds       float64 `json:"elapsed_seconds"`
+	SearchSeconds float64 `json:"search_elapsed_seconds,omitempty"`
+	// Skip reasons combine both streams. Canceled arrivals are excluded.
+	SkippedLate int       `json:"skipped_late,omitempty"`
+	SkippedBusy int       `json:"skipped_busy,omitempty"`
+	All         Summary   `json:"reads"`
+	Families    []Summary `json:"families"`
+	Writes      Summary   `json:"updates"`
 }
 
 // Sample records one attempted operation. Client and Server use milliseconds.

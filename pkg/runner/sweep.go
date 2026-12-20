@@ -66,6 +66,7 @@ func (s Sweep) Run(ctx context.Context, ops Operations) ([]Step, error) {
 		})
 		step := s.Mix.Reduce(samples, qps, s.UpdatesPerSecond, s.Seconds, stats.Elapsed.Seconds())
 		step.StartedMS = stats.Start.UnixMilli()
+		step.SkippedLate, step.SkippedBusy = stats.SkippedLate, stats.SkippedBusy
 		steps = append(steps, step)
 		if err != nil {
 			return steps, err

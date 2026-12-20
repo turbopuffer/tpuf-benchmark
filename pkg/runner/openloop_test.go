@@ -41,10 +41,24 @@ func TestNoQueue(t *testing.T) {
 			time.Sleep(2 * time.Second)
 			return nil
 		})
-		if err != nil || sent.Load() != 1 || stats.Sent != 1 || stats.Planned != 4 || stats.Elapsed != 2*time.Second {
+		if err != nil || sent.Load() != 1 || stats.Sent != 1 || stats.SkippedBusy != 3 || stats.SkippedLate != 0 || stats.Planned != 4 || stats.Elapsed != 2*time.Second {
 			t.Fatal(sent.Load(), stats, err)
 		}
 	})
+}
+
+func TestDispatchDeadline(t *testing.T) {
+	for _, interval := range []time.Duration{time.Millisecond, 10 * time.Millisecond} {
+		slots := make(chan struct{}, 1)
+		var stats RunStats
+		limit := max(5*time.Millisecond, interval)
+		if stats.admit(limit+1, interval, slots) || !stats.admit(limit, interval, slots) || stats.admit(0, interval, slots) {
+			t.Fatal("unexpected dispatch")
+		}
+		if stats.SkippedLate != 1 || stats.SkippedBusy != 1 || stats.Sent != 1 {
+			t.Fatal(stats)
+		}
+	}
 }
 
 func TestCancellation(t *testing.T) {

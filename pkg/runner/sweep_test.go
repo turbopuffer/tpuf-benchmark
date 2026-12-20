@@ -25,6 +25,17 @@ func (o *testOps) Update(_ context.Context, seq, revision int) bool {
 	return true
 }
 
+func TestBusySweep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mix := Mix{Families: 1, Class: func(int) int { return 0 }}
+		s := Sweep{Rates: []int{2}, Seconds: 1, Workers: 1, UpdatesPerSecond: 2, Mix: mix}
+		steps, err := s.Run(t.Context(), new(testOps))
+		if err != nil || len(steps) != 1 || steps[0].SkippedBusy != 2 || steps[0].SkippedLate != 0 || steps[0].Writes.Skipped != 2 {
+			t.Fatal(steps, err)
+		}
+	})
+}
+
 func TestSweep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mix := Mix{Families: 2, Class: func(seq int) int { return seq % 2 }}

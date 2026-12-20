@@ -33,6 +33,8 @@ type RunStats struct {
 	Start         time.Time
 	Elapsed       time.Duration
 	Planned, Sent int
+	SkippedLate   int // dispatch missed its deadline
+	SkippedBusy   int // all worker slots were in use
 }
 
 func (s Schedule) counts() (int, int) {
@@ -71,6 +73,22 @@ func waitUntil(ctx context.Context, deadline time.Time) bool {
 	return ctx.Err() == nil
 }
 
+// Classify a skip once. A late arrival does not compete for a worker.
+func (s *RunStats) admit(delay, interval time.Duration, slots chan<- struct{}) bool {
+	if delay > max(5*time.Millisecond, interval) {
+		s.SkippedLate++
+		return false
+	}
+	select {
+	case slots <- struct{}{}:
+		s.Sent++
+		return true
+	default:
+		s.SkippedBusy++
+		return false
+	}
+}
+
 // Run skips arrivals when all workers are busy or dispatch is over one
 // interval late (5 ms grace at high rates). A callback error cancels the
 // step. Record ordinary request failures in the callback and return nil
@@ -90,15 +108,9 @@ func (s Schedule) Run(ctx context.Context, send func(context.Context, Arrival) e
 		if !waitUntil(ctx, a.Due) {
 			return false
 		}
-		if time.Since(a.Due) > max(5*time.Millisecond, interval) {
+		if !stats.admit(time.Since(a.Due), interval, slots) {
 			return true
 		}
-		select {
-		case slots <- struct{}{}:
-		default:
-			return true
-		}
-		stats.Sent++
 		wg.Go(func() {
 			defer func() { <-slots }()
 			if err := send(ctx, a); err != nil {
