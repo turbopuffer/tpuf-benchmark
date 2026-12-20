@@ -55,12 +55,6 @@ sequential = true
 
 Each workload's throughput is then computed over the time it ran.
 
-The runner schedules requests at a fixed rate. Each workload has its own
-concurrency limit. Busy workers skip arrivals and the log reports planned,
-sent, and skipped requests. Client latency starts at the scheduled arrival
-and includes request preparation. Writes are spaced at `wps / upsert_batch_size`
-batches per second. Only whole batches fit in the measurement window.
-
 ### Public passage vectors
 
 Set `datasource = "WikiQwen3"` on setup and query workloads. Use cosine distance and the same dimensions and precision throughout. For example, the following template fragments use 512D i8.

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"os"
 	"strings"
@@ -78,9 +77,6 @@ func (d *Definition) ensureDefaults() {
 // validate checks the definition upfront, so that a misconfigured workload
 // doesn't only surface after earlier workloads have run.
 func (d *Definition) validate() error {
-	if d.Duration <= 0 || d.Namespaces <= 0 {
-		return errors.New("duration and namespaces must be positive")
-	}
 	if n := len(d.Workloads.Query) + len(d.Workloads.Upsert); len(d.WorkloadOrder) != n {
 		return fmt.Errorf("found %d workload(s) in the definition file, but %d were decoded", len(d.WorkloadOrder), n)
 	}
@@ -201,9 +197,6 @@ func (w *QueryWorkload) ensureDefaults() {
 }
 
 func (w *QueryWorkload) validate() error {
-	if !(w.QPS > 0) || math.IsInf(w.QPS, 0) || w.Concurrency <= 0 {
-		return errors.New("qps and concurrency must be positive and finite")
-	}
 	if w.ActiveNamespacePct < 0 || w.ActiveNamespacePct > 1 {
 		return errors.New("active_namespace_pct must be between 0 and 1")
 	}
@@ -237,9 +230,6 @@ func (w *UpsertWorkload) ensureDefaults() {
 }
 
 func (w *UpsertWorkload) validate() error {
-	if !(w.WPS > 0) || math.IsInf(w.WPS, 0) || w.Concurrency <= 0 {
-		return errors.New("wps and concurrency must be positive and finite")
-	}
 	if w.UpsertBatchSize <= 0 {
 		return errors.New("upsert_batch_size must be greater than 0")
 	}
