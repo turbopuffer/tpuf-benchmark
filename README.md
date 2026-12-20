@@ -57,22 +57,27 @@ Each workload's throughput is then computed over the time it ran.
 
 ### Public passage vectors
 
-Set `datasource = "WikiQwen3"` on setup and query workloads. Use cosine distance and the same dimensions and precision throughout. For example, the following template fragments use 512D i8.
+The [100M vector benchmark](benchmarks/vector-100m-512-i8.toml) searches by
+example using held-out passages. Set the same datasource on setup and query
+workloads. Use document IDs from 1 through `setup.document_count`.
 
-```toml
-document_template = '''{{ $id := id }}{"id":{{ $id }},"vector":{{ wiki_document $id 512 "i8" }}}'''
-template = '''{"rank_by":["vector","ANN",{{ wiki_query 512 "i8" }}],"top_k":10}'''
-```
+| Datasource | Template functions | Maximum documents | Cache space |
+| --- | --- | ---: | ---: |
+| `MSMarcoVectors` | `msmarco_document`, `msmarco_query` | 113,504,366 | 208 GB for 100M |
+| `WikiQwen3` | `wiki_document`, `wiki_query` | 17,456,815 | 2.43 GB for 1M |
 
-Use IDs from 1 through `setup.document_count` (at most 17,456,815). The reader checks SHA-256 hashes in `DATASET_CACHE_DIR` and downloads missing vector files from Hugging Face on first use. Allow 2.43 GB for 1M documents. An independent bank of 8,192 passage vectors supplies the load queries. This measures similarity search by example. It does not model typed search queries.
+On first use, the reader downloads the required files to `DATASET_CACHE_DIR`
+and verifies their SHA-256 checksums. Both sources reserve 8,192 passages
+for load queries and another 8,192 for recall probes. Use 1024D f16 for the
+original vectors. The example takes the first 512 dimensions and scales
+each vector to a peak absolute value of 127 before rounding to int8.
 
-[Wikipedia passage embeddings by Sherlock-Comms](https://huggingface.co/datasets/Sherlock-Comms/wikipedia-en-2026-07-01-qwen3-embed-4b/tree/92699a4a1fb267a0d8c8a6b45259fbb8b1d498b2) use Qwen3-Embedding-4B and English Wikipedia text © its authors. The vectors and their adaptations use [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The reader takes the first 512 or all 1,024 components. For i8 it scales each vector by 127 divided by its largest absolute value and rounds to the nearest integer.
+- [Cohere MS MARCO v2.1](https://huggingface.co/datasets/CohereLabs/msmarco-v2.1-embed-english-v3/tree/e78737fe92ac1b783211b705c12207ca75fcc9b7/passages_npy) ([Apache 2.0](https://huggingface.co/datasets/CohereLabs/msmarco-v2.1-embed-english-v3#license))
+- [Sherlock-Comms Qwen3-Embedding-4B vectors](https://huggingface.co/datasets/Sherlock-Comms/wikipedia-en-2026-07-01-qwen3-embed-4b/tree/92699a4a1fb267a0d8c8a6b45259fbb8b1d498b2) from English Wikipedia © its authors. Vectors and adaptations use [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
-### 100M passage vector benchmark
-
-[vector-100m-512-i8.toml](benchmarks/vector-100m-512-i8.toml) uses `MSMarcoVectors` for both setup and queries. It downloads only the [Cohere MS MARCO v2.1 embedding files](https://huggingface.co/datasets/CohereLabs/msmarco-v2.1-embed-english-v3/tree/e78737fe92ac1b783211b705c12207ca75fcc9b7/passages_npy) ([Apache 2.0](https://huggingface.co/datasets/CohereLabs/msmarco-v2.1-embed-english-v3#license)). Allow 208 GB of cache space for 100M documents. A cold cache downloads and verifies all required shards before the first benchmark document is written.
-
-The `msmarco-cohere-v1` split reserves 8,192 passages for load and another 8,192 for recall, leaving 113,504,366 document IDs. Search is by example. The benchmark reports throughput and latency. The reader can also supply disjoint probes for recall evaluation. The 512D configuration takes a prefix of each 1024D vector and quantizes it as above. Use 1024D f16 for the original representation. Existing `CohereMSMarco` workloads with text and TREC queries are unchanged.
+Go callers can use [vectorpack](pkg/vectorpack) to read the same data and
+[runner](pkg/runner) to upload batches, measure recall, and run fixed-rate
+search and update workloads with their own client.
 
 ### Reproducing website benchmarks
 
