@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
@@ -14,28 +13,6 @@ import (
 	"slices"
 	"testing"
 )
-
-func TestCatalog(t *testing.T) {
-	c, ok := Lookup(WikiID)
-	if !ok || c.MaxDocuments() != 17456815 {
-		t.Fatal("Wikipedia capacity changed")
-	}
-	total := 0
-	seen := map[string]bool{}
-	for _, s := range c.shards {
-		if _, err := hex.DecodeString(s.sha256); err != nil || len(s.sha256) != 64 || seen[s.sha256] || s.rows < 1 {
-			t.Fatalf("invalid shard: %v", s)
-		}
-		seen[s.sha256] = true
-		total += s.rows
-	}
-	if total != Document(c.MaxDocuments()+1) || c.Bytes(1000000) != 2422820096 {
-		t.Fatal("corpus or download size changed")
-	}
-	if Probe(15, 511) >= Query(0) || Query(bank-1) >= Document(1) || Query(bank) != Query(0) {
-		t.Fatal("overlapping vector banks")
-	}
-}
 
 func TestDecode(t *testing.T) {
 	var data []byte

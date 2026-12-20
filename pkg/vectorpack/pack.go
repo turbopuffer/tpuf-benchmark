@@ -120,25 +120,6 @@ func (s shard) verify(ctx context.Context, r io.Reader, w io.Writer) error {
 	return nil
 }
 
-// The load and probe banks precede all indexed rows. IDs are one-based.
-// Each of up to 16 families has room for 512 independent recall probes.
-func Document(id int) int          { return 2*bank + id - 1 }
-func Query(seq int) int            { return bank + seq%bank }
-func Probe(family, sample int) int { return family*512 + sample }
-
-// locate maps a validated logical row to its file and byte offset.
-func (c Corpus) locate(row int) (int, int64) {
-	if c.Dataset == msDataset {
-		row = msMarcoRow(row)
-	}
-	i := 0
-	for row >= c.shards[i].rows {
-		row -= c.shards[i].rows
-		i++
-	}
-	return i, int64(header) + int64(row)*rowBytes
-}
-
 // Vector returns a fresh slice suitable for a cosine-distance API request.
 func (p *Pack) Vector(row int) ([]float32, error) {
 	if row < 0 || row >= Document(p.docs+1) {
