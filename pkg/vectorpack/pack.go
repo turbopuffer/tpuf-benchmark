@@ -19,21 +19,24 @@ type Fetch func(context.Context, string) (io.ReadCloser, error)
 // Pack supports concurrent random access without holding the corpus in RAM.
 type Pack struct {
 	files     []*os.File
+	shards    []shard
 	docs, dim int
 	quantize  bool
 }
 
 // Open verifies every required file before making any vectors available.
-func Open(ctx context.Context, dir string, docs, dim int, kind string, fetch Fetch) (*Pack, error) {
-	if docs < 1 || docs > MaxDocuments || !Supported(dim, kind) || dir == "" {
+func (c Corpus) Open(ctx context.Context, dir string, docs, dim int, kind string, fetch Fetch) (*Pack, error) {
+	shards := c.required(docs)
+	if len(shards) == 0 || !Supported(dim, kind) || dir == "" {
 		return nil, errors.New("unsupported vector pack configuration")
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	p := &Pack{docs: docs, dim: dim, quantize: kind == "i8"}
-	for _, s := range required(docs) {
-		f, err := s.open(ctx, dir, fetch)
+	p := &Pack{shards: shards, docs: docs, dim: dim, quantize: kind == "i8"}
+	base := "https://huggingface.co/datasets/" + c.Dataset + "/resolve/" + c.Revision + "/"
+	for _, s := range shards {
+		f, err := s.open(ctx, dir, base, fetch)
 		if err != nil {
 			p.Close()
 			return nil, fmt.Errorf("open %s: %w", s.path, err)
@@ -49,7 +52,7 @@ func (p *Pack) Close() {
 	}
 }
 
-func (s shard) open(ctx context.Context, dir string, fetch Fetch) (*os.File, error) {
+func (s shard) open(ctx context.Context, dir, base string, fetch Fetch) (*os.File, error) {
 	path := filepath.Join(dir, s.sha256)
 	info, err := os.Lstat(path)
 	switch {
@@ -69,7 +72,7 @@ func (s shard) open(ctx context.Context, dir string, fetch Fetch) (*os.File, err
 	case !os.IsNotExist(err) || fetch == nil:
 		return nil, err
 	}
-	body, err := fetch(ctx, "https://huggingface.co/datasets/"+Dataset+"/resolve/"+Revision+"/"+s.path)
+	body, err := fetch(ctx, base+s.path)
 	if err != nil {
 		return nil, err
 	}
@@ -129,8 +132,8 @@ func (p *Pack) Vector(row int) ([]float32, error) {
 		return nil, errors.New("vector index out of bounds")
 	}
 	i := 0
-	for row >= catalog[i].rows {
-		row -= catalog[i].rows
+	for row >= p.shards[i].rows {
+		row -= p.shards[i].rows
 		i++
 	}
 	var buf [rowBytes]byte

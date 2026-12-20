@@ -16,16 +16,20 @@ import (
 )
 
 func TestCatalog(t *testing.T) {
+	c, ok := Lookup(WikiID)
+	if !ok || c.MaxDocuments() != 17456815 {
+		t.Fatal("Wikipedia capacity changed")
+	}
 	total := 0
 	seen := map[string]bool{}
-	for _, s := range catalog {
+	for _, s := range c.shards {
 		if _, err := hex.DecodeString(s.sha256); err != nil || len(s.sha256) != 64 || seen[s.sha256] || s.rows < 1 {
 			t.Fatalf("invalid shard: %v", s)
 		}
 		seen[s.sha256] = true
 		total += s.rows
 	}
-	if total != Document(MaxDocuments+1) || Bytes(1000000) != 2422820096 {
+	if total != Document(c.MaxDocuments()+1) || c.Bytes(1000000) != 2422820096 {
 		t.Fatal("corpus or download size changed")
 	}
 	if Probe(15, 511) >= Query(0) || Query(bank-1) >= Document(1) || Query(bank) != Query(0) {
@@ -59,17 +63,17 @@ func TestVerifiedCache(t *testing.T) {
 	s := shard{"example.npy", 1, fmt.Sprintf("%x", sha256.Sum256(data))}
 	dir := t.TempDir()
 	fetch := func(ctx context.Context, url string) (io.ReadCloser, error) {
-		if url != "https://huggingface.co/datasets/"+Dataset+"/resolve/"+Revision+"/example.npy" {
+		if url != "test/example.npy" {
 			t.Fatal(url)
 		}
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
 	for _, get := range []Fetch{fetch, nil} {
-		f, err := s.open(t.Context(), dir, get)
+		f, err := s.open(t.Context(), dir, "test/", get)
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := Pack{files: []*os.File{f}, docs: 1, dim: 512}
+		p := Pack{shards: []shard{s}, files: []*os.File{f}, docs: 1, dim: 512}
 		v, err := p.Vector(0)
 		if err != nil || len(v) != 512 || v[0] != 1 {
 			t.Fatal(err)
@@ -84,13 +88,13 @@ func TestVerifiedCache(t *testing.T) {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.open(t.Context(), dir, nil); err == nil {
+	if _, err := s.open(t.Context(), dir, "test/", nil); err == nil {
 		t.Fatal("accepted corrupt cache")
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.open(t.Context(), dir, fetch); err == nil {
+	if _, err := s.open(t.Context(), dir, "test/", fetch); err == nil {
 		t.Fatal("accepted corrupt download")
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {

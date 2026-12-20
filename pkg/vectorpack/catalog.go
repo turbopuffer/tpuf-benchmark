@@ -2,13 +2,12 @@
 package vectorpack
 
 const (
-	ID           = "wiki-qwen3-v1"
-	Dataset      = "Sherlock-Comms/wikipedia-en-2026-07-01-qwen3-embed-4b"
-	Revision     = "92699a4a1fb267a0d8c8a6b45259fbb8b1d498b2"
+	WikiID       = "wiki-qwen3-v1"
+	wikiDataset  = "Sherlock-Comms/wikipedia-en-2026-07-01-qwen3-embed-4b"
+	wikiRevision = "92699a4a1fb267a0d8c8a6b45259fbb8b1d498b2"
 	header       = 128
 	rowBytes     = 1024 * 2
 	bank         = 8192
-	MaxDocuments = 17473199 - 2*bank
 )
 
 type shard struct {
@@ -17,8 +16,8 @@ type shard struct {
 	sha256 string
 }
 
-// Order and row splits are part of ID. These are the LFS SHA-256s at Revision.
-var catalog = []shard{
+// Order and row splits are part of WikiID. Hashes are the LFS SHA-256s.
+var wiki = []shard{
 	{"enwiki-2026-07-01-p83232764p83590118/vecs_gpu0.npy", 10240, "e0a600539bc4a11d08ada188c893bb3dacb5b4a7207f3ba24ad76f56b21f466e"},
 	{"enwiki-2026-07-01-p83232764p83590118/vecs_gpu1.npy", 10496, "23df404485da8b5fd119e0427f3d1ae603b83e7f25ce49cc682406a333ab9827"},
 	{"enwiki-2026-07-01-p83232764p83590118/vecs_gpu2.npy", 20865, "3eeece7279005578a51e036fe986493865ddf2a1c773b661780acd94bcc2d2e8"},
@@ -84,21 +83,48 @@ func Supported(dim int, kind string) bool {
 	return (dim == 512 || dim == 1024) && (kind == "i8" || kind == "f16")
 }
 
-func required(docs int) []shard {
+// Corpus binds a versioned row order to immutable public files. Use Lookup
+// so a saved study can only select a known dataset, never a URL.
+type Corpus struct {
+	Dataset, Revision string
+	shards            []shard
+}
+
+func Lookup(id string) (Corpus, bool) {
+	switch id {
+	case WikiID:
+		return Corpus{wikiDataset, wikiRevision, wiki}, true
+	default:
+		return Corpus{}, false
+	}
+}
+
+func (c Corpus) MaxDocuments() int {
+	rows := 0
+	for _, s := range c.shards {
+		rows += s.rows
+	}
+	return max(0, rows-2*bank)
+}
+
+func (c Corpus) required(docs int) []shard {
+	if docs < 1 || docs > c.MaxDocuments() {
+		return nil
+	}
 	rows := docs + 2*bank
-	for i, s := range catalog {
+	for i, s := range c.shards {
 		rows -= s.rows
 		if rows <= 0 {
-			return catalog[:i+1]
+			return c.shards[:i+1]
 		}
 	}
 	return nil
 }
 
 // Bytes gives the total size of the required files, including held-out rows.
-func Bytes(docs int) int64 {
+func (c Corpus) Bytes(docs int) int64 {
 	var n int64
-	for _, s := range required(docs) {
+	for _, s := range c.required(docs) {
 		n += int64(header + s.rows*rowBytes)
 	}
 	return n

@@ -25,7 +25,8 @@ func (w *wikiQwen3) FuncMap(ctx context.Context) template.FuncMap {
 	vector := func(row, dims int, kind string) (string, error) {
 		w.once.Do(func() {
 			w.dims, w.kind = dims, kind
-			w.pack, w.err = vectorpack.Open(ctx, w.cfg.CacheDir, w.cfg.DocumentCount, dims, kind, fetch.Get)
+			corpus, _ := vectorpack.Lookup(vectorpack.WikiID)
+			w.pack, w.err = corpus.Open(ctx, w.cfg.CacheDir, w.cfg.DocumentCount, dims, kind, fetch.Get)
 			if w.err == nil {
 				context.AfterFunc(ctx, w.pack.Close)
 			}
