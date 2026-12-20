@@ -55,6 +55,19 @@ sequential = true
 
 Each workload's throughput is then computed over the time it ran.
 
+### Public passage vectors
+
+Set `datasource = "WikiQwen3"` on setup and query workloads. Use cosine distance and the same dimensions and precision throughout. For example, the following template fragments use 512D i8.
+
+```toml
+document_template = '''{{ $id := id }}{"id":{{ $id }},"vector":{{ wiki_document $id 512 "i8" }}}'''
+template = '''{"rank_by":["vector","ANN",{{ wiki_query 512 "i8" }}],"top_k":10}'''
+```
+
+Use IDs from 1 through `setup.document_count` (at most 17,456,815). The reader checks SHA-256 hashes in `DATASET_CACHE_DIR` and downloads missing vector files from Hugging Face on first use. Allow 2.43 GB for 1M documents. An independent bank of 8,192 passage vectors supplies the load queries. This measures similarity search by example. It does not model typed search queries.
+
+[Wikipedia passage embeddings by Sherlock-Comms](https://huggingface.co/datasets/Sherlock-Comms/wikipedia-en-2026-07-01-qwen3-embed-4b/tree/92699a4a1fb267a0d8c8a6b45259fbb8b1d498b2) use Qwen3-Embedding-4B and English Wikipedia text © its authors. The vectors and their adaptations use [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The reader takes the first 512 or all 1,024 components. For i8 it scales each vector by 127 divided by its largest absolute value and rounds to the nearest integer.
+
 ### Reproducing website benchmarks
 
 All benchmarks were run on a c2-standard-30 instance running in GCP

@@ -310,6 +310,7 @@ func cleanTemplate(tmpl string) string {
 // Init initializes the benchmark definition's templates and datasources, so
 // that the templates are ready to be rendered.
 func (d *Definition) Init(ctx context.Context, cfg datasource.Config) error {
+	cfg.DocumentCount = d.Setup.DocumentCount
 	datasources := make(map[datasource.Kind]datasource.Source)
 	getDatasource := func(datasourceKind datasource.Kind) datasource.Source {
 		ds, ok := datasources[datasourceKind]
