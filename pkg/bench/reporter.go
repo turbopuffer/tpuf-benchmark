@@ -267,6 +267,8 @@ func StartReporter(def *Definition, outputDir string, logger *output.Logger) (*R
 		}
 	}
 
+	r.firstReportTime = time.Now()
+	r.lastReportTime = r.firstReportTime
 	return r, nil
 }
 
@@ -552,10 +554,6 @@ func (r *Reporter) buildReportData(allPeriods bool, dur time.Duration) benchmark
 func (r *Reporter) maybePrintReport() {
 	now := time.Now()
 	if time.Since(r.lastReportTime) < r.printInterval {
-		return
-	} else if r.firstReportTime.IsZero() {
-		r.firstReportTime = now
-		r.lastReportTime = now
 		return
 	}
 
