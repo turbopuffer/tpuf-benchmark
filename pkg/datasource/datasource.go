@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"text/template"
+
+	"github.com/turbopuffer/tpuf-benchmark/pkg/vectorpack"
 )
 
 // Source is a datasource that can yield IDs, vectors, and/or texts.
@@ -22,6 +24,7 @@ type Kind string
 const (
 	DatasourceRandom                    Kind = "random"
 	DatasourceCohereWikipediaEmbeddings Kind = "CohereWikipediaEmbeddings"
+	DatasourceMSMarcoVectors            Kind = "MSMarcoVectors"
 	DatasourceWikiQwen3                 Kind = "WikiQwen3"
 	DatasourceCohereMSMarco             Kind = "CohereMSMarco"
 	DatasourceDeep1B                    Kind = "Deep1B"
@@ -31,7 +34,7 @@ const (
 // Valid returns true if the value is a known datasource ID.
 func (v Kind) Valid() bool {
 	switch v {
-	case DatasourceRandom, DatasourceCohereWikipediaEmbeddings, DatasourceCohereMSMarco, DatasourceWikiQwen3, DatasourceDeep1B, DatasourceTPCHLineitemSF10:
+	case DatasourceRandom, DatasourceCohereWikipediaEmbeddings, DatasourceCohereMSMarco, DatasourceMSMarcoVectors, DatasourceWikiQwen3, DatasourceDeep1B, DatasourceTPCHLineitemSF10:
 		return true
 	default:
 		return false
@@ -43,7 +46,7 @@ func (v Kind) Valid() bool {
 func (v *Kind) UnmarshalText(text []byte) error {
 	s := Kind(strings.TrimSpace(string(text)))
 	if !s.Valid() {
-		return fmt.Errorf("data source must be one of %q, %q, %q, %q, %q, or %q", DatasourceRandom, DatasourceCohereWikipediaEmbeddings, DatasourceCohereMSMarco, DatasourceWikiQwen3, DatasourceDeep1B, DatasourceTPCHLineitemSF10)
+		return fmt.Errorf("data source must be one of %q, %q, %q, %q, %q, %q, or %q", DatasourceRandom, DatasourceCohereWikipediaEmbeddings, DatasourceCohereMSMarco, DatasourceMSMarcoVectors, DatasourceWikiQwen3, DatasourceDeep1B, DatasourceTPCHLineitemSF10)
 	}
 	*v = s
 	return nil
@@ -72,7 +75,9 @@ func Make(ctx context.Context, src Kind, cfg Config) Source {
 	case DatasourceCohereWikipediaEmbeddings:
 		return CohereWikipediaEmbeddings(ctx, cfg)
 	case DatasourceWikiQwen3:
-		return &wikiQwen3{cfg: cfg}
+		return &passageVectors{cfg: cfg, source: vectorpack.WikiID, prefix: "wiki"}
+	case DatasourceMSMarcoVectors:
+		return &passageVectors{cfg: cfg, source: vectorpack.MSMarcoID, prefix: "msmarco"}
 	case DatasourceCohereMSMarco:
 		return CohereMSMarco(ctx, cfg)
 	case DatasourceDeep1B:

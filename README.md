@@ -68,6 +68,12 @@ Use IDs from 1 through `setup.document_count` (at most 17,456,815). The reader c
 
 [Wikipedia passage embeddings by Sherlock-Comms](https://huggingface.co/datasets/Sherlock-Comms/wikipedia-en-2026-07-01-qwen3-embed-4b/tree/92699a4a1fb267a0d8c8a6b45259fbb8b1d498b2) use Qwen3-Embedding-4B and English Wikipedia text © its authors. The vectors and their adaptations use [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The reader takes the first 512 or all 1,024 components. For i8 it scales each vector by 127 divided by its largest absolute value and rounds to the nearest integer.
 
+### 100M passage vector benchmark
+
+[vector-100m-512-i8.toml](benchmarks/vector-100m-512-i8.toml) uses `MSMarcoVectors` for both setup and queries. It downloads only the [Cohere MS MARCO v2.1 embedding files](https://huggingface.co/datasets/CohereLabs/msmarco-v2.1-embed-english-v3/tree/e78737fe92ac1b783211b705c12207ca75fcc9b7/passages_npy) ([Apache 2.0](https://huggingface.co/datasets/CohereLabs/msmarco-v2.1-embed-english-v3#license)). Allow 208 GB of cache space for 100M documents. A cold cache downloads and verifies all required shards before the first benchmark document is written.
+
+The `msmarco-cohere-v1` split reserves 8,192 passages for load and another 8,192 for recall, leaving 113,504,366 document IDs. Search is by example. The benchmark reports throughput and latency. The reader can also supply disjoint probes for recall evaluation. The 512D configuration takes a prefix of each 1024D vector and quantizes it as above. Use 1024D f16 for the original representation. Existing `CohereMSMarco` workloads with text and TREC queries are unchanged.
+
 ### Reproducing website benchmarks
 
 All benchmarks were run on a c2-standard-30 instance running in GCP
