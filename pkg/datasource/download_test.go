@@ -133,3 +133,13 @@ func TestDownloadRanged(t *testing.T) {
 		t.Fatalf("downloaded content does not match: got %d bytes, want %d", len(got), len(payload))
 	}
 }
+
+func TestMemoryMapFileError(t *testing.T) {
+	// A directory has a non-zero size but can't be memory-mapped, so the mmap
+	// syscall itself fails.
+	mmapped, err := MemoryMapFile(t.TempDir())
+	if err == nil {
+		mmapped.Unmap()
+		t.Fatal("expected an error memory-mapping a directory")
+	}
+}

@@ -497,10 +497,14 @@ func MemoryMapFile(fp string) (*MemoryMappedFile, error) {
 	}
 
 	var data []byte
+	var mmapErr error
 	if err := conn.Control(func(fd uintptr) {
-		data, err = syscall.Mmap(int(fd), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+		data, mmapErr = syscall.Mmap(int(fd), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
 	}); err != nil {
 		return nil, fmt.Errorf("failed to mmap file %s: %w", fp, err)
+	}
+	if mmapErr != nil {
+		return nil, fmt.Errorf("failed to mmap file %s: %w", fp, mmapErr)
 	}
 	return &MemoryMappedFile{Data: data}, nil
 }
