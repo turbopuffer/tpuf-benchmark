@@ -4,20 +4,31 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"maps"
 	"net/url"
 	"path"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"text/template"
+
+	"github.com/turbopuffer/tpuf-benchmark/pkg/datasource/catalog"
 )
 
+// CohereMSMarco streams Parquet fields for text and hybrid benchmarks.
+// The msmarco_document and msmarco_query helpers use pinned vectors for
+// reproducible retrieval by ID, independent of the streaming cursors.
 func CohereMSMarco(ctx context.Context, cfg Config) Source {
 	cfg.ParseConcurrency = max(1, cfg.ParseConcurrency)
-	return &cohereMSMarcoEmbeddings{dd: newDownloader(cfg)}
+	return &cohereMSMarcoEmbeddings{
+		dd:             newDownloader(cfg),
+		passageVectors: passageVectors{cfg: cfg, source: catalog.MSMarcoID, prefix: "msmarco"},
+	}
 }
 
 type cohereMSMarcoEmbeddings struct {
 	dd *downloader
+	passageVectors
 }
 
 // cohereMSMarcoQuery pairs an MSMarco query string with its embedding so hybrid
@@ -54,31 +65,27 @@ func (c *cohereMSMarcoEmbeddings) FuncMap(ctx context.Context) template.FuncMap 
 		return parsingAndDownloadingIterator(ctx, c.dd,
 			cohereMSMarcoPassageURLs(), parseCohereMSMarcoURLs)
 	})
-	// Queries are loaded lazily into a slice on first use, then cycled
-	// through indefinitely using an atomic index.
-	var (
-		queriesOnce sync.Once
-		queries     []cohereMSMarcoQuery
-		queriesErr  error
-		queryIdx    atomic.Uint64
-	)
-	loadQueries := func() {
-		const queryURL = "https://huggingface.co/datasets/Cohere/msmarco-v2.1-embed-english-v3/resolve/main/queries_parquet/queries.parquet?download=true"
-		seq := parsingAndDownloadingIterator(ctx, c.dd,
-			singletonSeq2("queries.parquet", queryURL), parseCohereMSMarcoQueries)
-		for q, err := range seq {
-			if err != nil {
-				queriesErr = err
-				return
-			}
-			queries = append(queries, q)
+	// Keep the original cache key and query order for streaming benchmarks.
+	loadQueries := sync.OnceValues(func() ([]cohereMSMarcoQuery, error) {
+		const queryURL = "https://huggingface.co/datasets/Cohere/msmarco-v2.1-embed-english-v3/resolve/main/" + catalog.MSMarcoQueryPath + "?download=true"
+		path, err := c.dd.maybeDownloadFile(ctx, "queries.parquet", queryURL, c.dd.cfg.Hooks, nil)
+		if err != nil {
+			return nil, err
 		}
-		if len(queries) == 0 {
-			queriesErr = fmt.Errorf("no queries found in dataset")
+		return readMSMarcoQueries(path)
+	})
+	var queryIdx atomic.Uint64
+	nextQuery := func() cohereMSMarcoQuery {
+		queries, err := loadQueries()
+		if err != nil {
+			panic(err)
 		}
+		idx := queryIdx.Add(1) - 1
+		return queries[idx%uint64(len(queries))]
 	}
 
-	return template.FuncMap{
+	funcs := c.passageVectors.FuncMap(ctx)
+	maps.Copy(funcs, template.FuncMap{
 		"text": func() string {
 			text, err, ok := nextText()
 			if !ok {
@@ -115,23 +122,10 @@ func (c *cohereMSMarcoEmbeddings) FuncMap(ctx context.Context) template.FuncMap 
 			}
 			return vectorToString(vec, dims)
 		},
-		"query": func() cohereMSMarcoQuery {
-			queriesOnce.Do(loadQueries)
-			if queriesErr != nil {
-				panic(queriesErr)
-			}
-			idx := queryIdx.Add(1) - 1
-			return queries[idx%uint64(len(queries))]
-		},
-		"full_text_query": func() string {
-			queriesOnce.Do(loadQueries)
-			if queriesErr != nil {
-				panic(queriesErr)
-			}
-			idx := queryIdx.Add(1) - 1
-			return queries[idx%uint64(len(queries))].text
-		},
-	}
+		"query":           nextQuery,
+		"full_text_query": func() string { return nextQuery().text },
+	})
+	return funcs
 }
 
 // cohereMSMarcoPassageURLs returns a sequence of (name, url) pairs for the
@@ -210,15 +204,19 @@ func parseCohereMSMarcoURLs(mmapped *MemoryMappedFile) (iter.Seq[string], error)
 	return f.strings(column)
 }
 
-func parseCohereMSMarcoQueries(mmapped *MemoryMappedFile) (iter.Seq[cohereMSMarcoQuery], error) {
-	const textColumn = 1
-	const embColumn = 3
-	const dims = 1024
-
-	f, err := openParquetFile(mmapped)
+// Both readers use the same TREC file. Keep text and vector paired in file
+// order. Only the pinned reader partitions queries between load and recall.
+func readMSMarcoQueries(path string) ([]cohereMSMarcoQuery, error) {
+	m, err := MemoryMapFile(path)
 	if err != nil {
 		return nil, err
 	}
+	defer m.Unmap()
+	f, err := openParquetFile(m)
+	if err != nil {
+		return nil, err
+	}
+	const textColumn, embColumn, dims = 1, 3, 1024
 	texts, err := f.strings(textColumn)
 	if err != nil {
 		return nil, err
@@ -227,25 +225,13 @@ func parseCohereMSMarcoQueries(mmapped *MemoryMappedFile) (iter.Seq[cohereMSMarc
 	if err != nil {
 		return nil, err
 	}
-	return func(yield func(cohereMSMarcoQuery) bool) {
-		nextVector, stop := iter.Pull(vectors)
-		defer stop()
-		for text := range texts {
-			vec, ok := nextVector()
-			if !ok {
-				panic(fmt.Errorf("parquet columns %d and %d have differing lengths", textColumn, embColumn))
-			}
-			if !yield(cohereMSMarcoQuery{text: text, vec: vec}) {
-				return
-			}
-		}
-	}, nil
-}
-
-func singletonSeq2[T, U any](x T, y U) iter.Seq2[T, U] {
-	return func(yield func(T, U) bool) {
-		if !yield(x, y) {
-			return
-		}
+	queryTexts, embeddings := slices.Collect(texts), slices.Collect(vectors)
+	if len(queryTexts) == 0 || len(queryTexts) != len(embeddings) {
+		return nil, fmt.Errorf("MS MARCO queries: got %d texts and %d embeddings", len(queryTexts), len(embeddings))
 	}
+	queries := make([]cohereMSMarcoQuery, len(queryTexts))
+	for i, text := range queryTexts {
+		queries[i] = cohereMSMarcoQuery{text: text, vec: embeddings[i]}
+	}
+	return queries, nil
 }

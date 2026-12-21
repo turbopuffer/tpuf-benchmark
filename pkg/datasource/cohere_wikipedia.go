@@ -4,18 +4,25 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"maps"
 	"net/url"
 	"path"
 	"text/template"
+
+	"github.com/turbopuffer/tpuf-benchmark/pkg/datasource/catalog"
 )
 
 func CohereWikipediaEmbeddings(ctx context.Context, cfg Config) Source {
 	cfg.ParseConcurrency = max(1, cfg.ParseConcurrency)
-	return &cohereWikipediaEmbeddings{dd: newDownloader(cfg)}
+	return &cohereWikipediaEmbeddings{
+		dd:             newDownloader(cfg),
+		passageVectors: passageVectors{cfg: cfg, source: catalog.WikiID, prefix: "wiki"},
+	}
 }
 
 type cohereWikipediaEmbeddings struct {
 	dd *downloader
+	passageVectors
 }
 
 var _ Source = (*cohereWikipediaEmbeddings)(nil)
@@ -33,7 +40,9 @@ func (c *cohereWikipediaEmbeddings) FuncMap(ctx context.Context) template.FuncMa
 			cohereWikipediaEmbeddingURLs(), parseCohereWikipediaEmbeddingsTexts)
 	})
 
-	return template.FuncMap{
+	// Keep the original streaming cursors independent of ID-based access.
+	funcs := c.passageVectors.FuncMap(ctx)
+	maps.Copy(funcs, template.FuncMap{
 		"text": func() string {
 			text, err, ok := nextText()
 			if !ok {
@@ -52,7 +61,8 @@ func (c *cohereWikipediaEmbeddings) FuncMap(ctx context.Context) template.FuncMa
 			}
 			return vectorToString(vec, dims)
 		},
-	}
+	})
+	return funcs
 }
 
 type cohereLanguageDataset struct {
