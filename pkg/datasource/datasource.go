@@ -50,6 +50,8 @@ func (v *Kind) UnmarshalText(text []byte) error {
 
 // Config configures a datasource.
 type Config struct {
+	DocumentCount    int
+	CacheOnly        bool // Require preloaded files for pinned embeddings.
 	CacheDir         string
 	ParseConcurrency int
 	Hooks            Hooks

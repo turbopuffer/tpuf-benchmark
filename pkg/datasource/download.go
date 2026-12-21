@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 )
 
 const (
@@ -83,7 +82,7 @@ func (d *downloader) Download(
 		defer close(ch)
 		for key, url := range fileURLs {
 			res := DownloadResult{Key: key, SourceURL: url}
-			fp, err := d.maybeDownloadFile(ctx, key, url, hooks)
+			fp, err := d.maybeDownloadFile(ctx, key, url, hooks, nil)
 			if err != nil {
 				res.Err = err
 			} else {
@@ -99,18 +98,35 @@ func (d *downloader) Download(
 	return ch
 }
 
-func (d *downloader) maybeDownloadFile(ctx context.Context, key, url string, hooks Hooks) (string, error) {
+func (d *downloader) maybeDownloadFile(ctx context.Context, key, url string, hooks Hooks, check *fileCheck) (string, error) {
 	fp := filepath.Join(d.cfg.CacheDir, key)
-	if _, err := os.Stat(fp); err == nil {
+	stat := os.Stat
+	if check != nil {
+		stat = os.Lstat // Reject symlinks for checksum-pinned cache entries.
+	}
+	if info, err := stat(fp); err == nil {
+		if check != nil {
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("expected a regular file: %s", fp)
+			}
+			f, err := os.Open(fp)
+			if err != nil {
+				return "", err
+			}
+			defer f.Close()
+			if err := check.copy(ctx, io.Discard, f); err != nil {
+				return "", err
+			}
+		}
 		if hooks.OnLoadCachedFile != nil {
 			hooks.OnLoadCachedFile(url)
 		}
 		return fp, nil
-	} else if !os.IsNotExist(err) {
+	} else if !os.IsNotExist(err) || (check != nil && d.cfg.CacheOnly) {
 		return "", err
 	}
 	// Not yet downloaded or the download is in-flight.
-	if err := d.downloadFile(ctx, fp, url, hooks.OnDownload); err != nil {
+	if err := d.downloadFile(ctx, fp, url, hooks.OnDownload, check); err != nil {
 		return "", err
 	}
 	return fp, nil
@@ -147,7 +163,7 @@ func (d *downloader) withDedup(key string, fn func() error) error {
 	return err
 }
 
-func (d *downloader) downloadFile(ctx context.Context, fp, url string, onDownload OnDownload) error {
+func (d *downloader) downloadFile(ctx context.Context, fp, url string, onDownload OnDownload, check *fileCheck) error {
 	// Track inflight downloads by URL (not key) so that two datasources
 	// that happen to use the same key for different URLs are not
 	// incorrectly deduplicated.
@@ -155,7 +171,7 @@ func (d *downloader) downloadFile(ctx context.Context, fp, url string, onDownloa
 		if err := os.MkdirAll(filepath.Dir(fp), 0755); err != nil {
 			return fmt.Errorf("failed to create cache directory for %s: %w", fp, err)
 		}
-		return downloadFileSequential(ctx, fp, url, onDownload)
+		return downloadFileSequential(ctx, fp, url, onDownload, check)
 	})
 }
 
@@ -263,29 +279,27 @@ func (d *downloader) downloadRangedFile(ctx context.Context, fp string, req Rang
 			body = &downloadProgressReader{resp: resp, sourceURL: req.URL, onDownload: onDownload}
 		}
 
-		return atomicWriteFromReader(fp, body)
+		return atomicWriteFromReader(ctx, fp, body, nil)
 	})
 }
 
 // atomicWriteFromReader writes the contents of body to fp by first writing to a
 // temporary file and then atomically renaming it to fp on success.
-func atomicWriteFromReader(fp string, body io.Reader) error {
-	tmp := fp + ".tmp"
-	f, err := os.Create(tmp)
+func atomicWriteFromReader(ctx context.Context, fp string, body io.Reader, check *fileCheck) error {
+	f, err := os.CreateTemp(filepath.Dir(fp), ".download-*")
 	if err != nil {
-		return fmt.Errorf("failed to create file %s: %w", tmp, err)
+		return fmt.Errorf("failed to create file for %s: %w", fp, err)
 	}
-	if _, err := io.Copy(f, body); err != nil {
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := check.copy(ctx, f, body); err != nil {
 		f.Close()
-		os.Remove(tmp)
 		return fmt.Errorf("failed to write to file %s: %w", tmp, err)
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
 		return fmt.Errorf("failed to close file %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, fp); err != nil {
-		os.Remove(tmp)
 		return fmt.Errorf("failed to rename %s to %s: %w", tmp, fp, err)
 	}
 	return nil
@@ -330,14 +344,17 @@ func headRequest(ctx context.Context, url string) (size int64, acceptsRanges boo
 	return resp.ContentLength, resp.Header.Get("Accept-Ranges") == "bytes", nil
 }
 
-// downloadFileSequential downloads url to fp+".tmp" using a single GET request,
-// then renames the tmp file to fp on success.
-func downloadFileSequential(ctx context.Context, fp, url string, onDownload OnDownload) error {
+// downloadFileSequential publishes a single GET atomically after any checks pass.
+func downloadFileSequential(ctx context.Context, fp, url string, onDownload OnDownload, check *fileCheck) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request for %s: %w", url, err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client := http.DefaultClient
+	if check != nil {
+		client = publicDatasetClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to download %s: %w", url, err)
 	}
@@ -353,7 +370,7 @@ func downloadFileSequential(ctx context.Context, fp, url string, onDownload OnDo
 		body = &downloadProgressReader{resp: resp, sourceURL: url, onDownload: onDownload}
 	}
 
-	return atomicWriteFromReader(fp, body)
+	return atomicWriteFromReader(ctx, fp, body, check)
 }
 
 // parsedItem is an item produced by a parse worker, sent over the output
@@ -491,22 +508,9 @@ func MemoryMapFile(fp string) (*MemoryMappedFile, error) {
 		return nil, fmt.Errorf("file %s has size %d which is too large", fp, size)
 	}
 
-	conn, err := f.SyscallConn()
+	data, err := mapReadOnly(f, int(size))
 	if err != nil {
-		return nil, fmt.Errorf("failed to get syscall connection for file %s: %w", fp, err)
-	}
-
-	var data []byte
-	if err := conn.Control(func(fd uintptr) {
-		data, err = syscall.Mmap(int(fd), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
-	}); err != nil {
-		return nil, fmt.Errorf("failed to mmap file %s: %w", fp, err)
+		return nil, fmt.Errorf("failed to map file %s: %w", fp, err)
 	}
 	return &MemoryMappedFile{Data: data}, nil
-}
-
-// Unmap unmaps the memory-mapped file.
-// Must be called by callers before being dropped.
-func (mmf *MemoryMappedFile) Unmap() {
-	syscall.Munmap(mmf.Data)
 }

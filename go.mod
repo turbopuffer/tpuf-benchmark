@@ -15,6 +15,7 @@ require (
 	github.com/spf13/cobra v1.9.1
 	github.com/spf13/pflag v1.0.6
 	github.com/turbopuffer/turbopuffer-go v1.12.2
+	github.com/x448/float16 v0.8.4
 	golang.org/x/exp v0.0.0-20250718183923-645b1fa84792
 	golang.org/x/sync v0.18.0
 	gonum.org/v1/gonum v0.15.1

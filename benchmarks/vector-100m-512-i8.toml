@@ -1,0 +1,38 @@
+name = "vector_100m_512_i8"
+namespaces = 1
+duration = "30m"
+description = """
+Warm cosine search over 100M Cohere MS MARCO passage embeddings. Uses
+a 512D prefix of each 1024D vector, quantized to i8. Queries use real TREC
+search embeddings. Allow 208 GB of free space in DATASET_CACHE_DIR.
+"""
+
+[setup]
+wait_for_indexing = true
+warm_cache = true
+wait_for_cache_hit_ratio = 1.00
+document_count = 100_000_000
+datasource = "CohereMSMarco"
+document_template = '''
+{{ $id := id }}
+{"id": {{ $id }}, "vector": {{ msmarco_document $id 512 "i8" }}}
+'''
+upsert_template = '''
+{
+    "upsert_rows": [{{ .UpsertBatchPlaceholder }}],
+    "distance_metric": "cosine_distance",
+    "disable_backpressure": true,
+    "schema": {"vector": {"type": "[512]i8", "ann": true}}
+}
+'''
+
+[workload.query.vector]
+qps = 500
+concurrency = 128
+datasource = "CohereMSMarco"
+template = '''
+{
+    "top_k": 10,
+    "rank_by": ["vector", "ANN", {{ msmarco_query 512 "i8" }}]
+}
+'''
