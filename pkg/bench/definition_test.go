@@ -156,10 +156,11 @@ func TestPrepareWorkloadVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	def.Setup = SetupDefinition{Datasource: datasource.DatasourceRandom, DocumentCount: 1}
+	// A document lookup in setup must not trigger passage preparation.
+	def.Workloads.Query["vector"].QueryTemplate.raw += `{{/* msmarco_document */}}`
 	// An ordinary file in place of the cache directory fails before any download.
 	err = def.Init(t.Context(), datasource.Config{CacheDir: "../../go.mod"})
-	if err == nil || !strings.Contains(err.Error(), "CohereMSMarco") {
+	if err == nil || !strings.Contains(err.Error(), "preparing msmarco_query") {
 		t.Fatalf("expected cache error at initialization, got %v", err)
 	}
 }

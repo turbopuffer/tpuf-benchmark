@@ -9,44 +9,57 @@ import (
 	"github.com/turbopuffer/tpuf-benchmark/pkg/datasource/catalog"
 )
 
-// A definition shares one verified reader across its templates. Listing and
-// parsing a definition never download vectors. First use sets the format.
+// Setup can be skipped when a namespace is reused. Keep the query bank
+// independent so replay never needs to open the document shards.
 type passageVectors struct {
-	cfg            Config
-	source, prefix string
-	open, format   sync.Once
-	dims           int
-	kind           string
-	reader         *Vectors
-	err            error
+	cfg                Config
+	source, prefix     string
+	documents, queries vectorReader
+	format             sync.Once
+	dims               int
+	kind               string
 }
 
-func (w *passageVectors) PreparedFuncs() []string {
-	return []string{w.prefix + "_document", w.prefix + "_query"}
+type vectorReader struct {
+	once   sync.Once
+	reader *Vectors
+	err    error
 }
 
-// Prepare verifies the native files once, before timed traffic. Setup-only
-// sources can still open lazily when the first document is rendered.
-func (w *passageVectors) Prepare(ctx context.Context) error {
-	w.open.Do(func() {
-		w.reader, w.err = OpenVectors(ctx, w.cfg, w.source, 1024, "f16")
-		if w.err == nil {
-			context.AfterFunc(ctx, w.reader.Close)
+func (w *passageVectors) open(ctx context.Context, documents bool) (*Vectors, error) {
+	cfg, ref := w.cfg, &w.documents
+	if !documents {
+		cfg.DocumentCount = 0
+		ref = &w.queries
+	}
+	ref.once.Do(func() {
+		ref.reader, ref.err = OpenVectors(ctx, cfg, w.source, 1024, "f16")
+		if ref.err == nil {
+			context.AfterFunc(ctx, ref.reader.Close)
 		}
 	})
-	return w.err
+	return ref.reader, ref.err
+}
+
+// PreparedFuncs maps template functions to the data they need before timing.
+func (w *passageVectors) PreparedFuncs(ctx context.Context) map[string]func() error {
+	return map[string]func() error{
+		w.prefix + "_document": func() error { _, err := w.open(ctx, true); return err },
+		w.prefix + "_query":    func() error { _, err := w.open(ctx, false); return err },
+	}
 }
 
 func (w *passageVectors) FuncMap(ctx context.Context) template.FuncMap {
 	vector := func(row catalog.Row, dims int, kind string) (string, error) {
-		if err := w.Prepare(ctx); err != nil {
+		reader, err := w.open(ctx, row.DocumentID() != 0)
+		if err != nil {
 			return "", err
 		}
 		w.format.Do(func() { w.dims, w.kind = dims, kind })
 		if dims != w.dims || kind != w.kind {
 			return "", errors.New("use the same vector type and dimensions throughout the benchmark")
 		}
-		v, err := w.reader.vectorAs(row, dims, kind)
+		v, err := reader.vectorAs(row, dims, kind)
 		if err != nil {
 			return "", err
 		}

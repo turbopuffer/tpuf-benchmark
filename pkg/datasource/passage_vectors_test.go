@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"text/template"
+
+	"github.com/turbopuffer/tpuf-benchmark/pkg/datasource/catalog"
 )
 
 func TestLazyPassageTemplates(t *testing.T) {
@@ -25,5 +27,23 @@ func TestLazyPassageTemplates(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestQueryOnlyPreparation(t *testing.T) {
+	ctx := t.Context()
+	// A fleet may contain more documents than a single corpus can hold.
+	// Query-only access must still try the small query file, even then.
+	w := passageVectors{source: catalog.MSMarcoID, prefix: "msmarco",
+		cfg: Config{CacheDir: t.TempDir(), CacheOnly: true, DocumentCount: 1_000_000_000}}
+	prepare := w.PreparedFuncs(ctx)
+	if err := prepare["msmarco_query"](); err == nil || !strings.Contains(err.Error(), catalog.MSMarcoQuerySHA256) {
+		t.Fatalf("expected a query file cache miss, got %v", err)
+	}
+	if w.documents.err != nil || w.documents.reader != nil {
+		t.Fatal("query opened document reader")
+	}
+	if err := prepare["msmarco_document"](); err == nil || !strings.Contains(err.Error(), "invalid embedding configuration") {
+		t.Fatalf("expected independent document validation, got %v", err)
 	}
 }

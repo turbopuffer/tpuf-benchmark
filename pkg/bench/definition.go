@@ -312,10 +312,9 @@ func cleanTemplate(tmpl string) string {
 func (d *Definition) Init(ctx context.Context, cfg datasource.Config) error {
 	cfg.DocumentCount = d.Setup.DocumentCount
 	type preparedSource interface {
-		PreparedFuncs() []string
-		Prepare(context.Context) error
+		PreparedFuncs(context.Context) map[string]func() error
 	}
-	timed := make(map[datasource.Kind]preparedSource)
+	timed := make(map[string]func() error)
 	datasources := make(map[datasource.Kind]datasource.Source)
 	initTemplates := func(kind datasource.Kind, workload bool, tmpls ...*Template) error {
 		ds := datasources[kind]
@@ -329,18 +328,20 @@ func (d *Definition) Init(ctx context.Context, cfg datasource.Config) error {
 				return err
 			}
 		}
-		// Legacy MS MARCO templates only use streaming functions. Ask the
-		// template parser whether these valid templates need the pinned
-		// helpers, so a comment or literal cannot trigger a large download.
-		if src, ok := ds.(preparedSource); ok && workload && timed[kind] == nil {
-			for _, name := range src.PreparedFuncs() {
+		// Removing a helper from a valid template's function map tells us
+		// whether it is called, even inside nested pipelines. Comments and
+		// literals must not trigger a dataset download.
+		if src, ok := ds.(preparedSource); ok && workload {
+			for name, prepare := range src.PreparedFuncs(ctx) {
+				fn := funcs[name]
 				delete(funcs, name)
-			}
-			for _, tmpl := range tmpls {
-				if _, err := template.New("").Funcs(funcs).Parse(tmpl.raw); err != nil {
-					timed[kind] = src
-					break
+				for _, tmpl := range tmpls {
+					if _, err := template.New("").Funcs(funcs).Parse(tmpl.raw); err != nil {
+						timed[name] = prepare
+						break
+					}
 				}
+				funcs[name] = fn
 			}
 		}
 		return nil
@@ -365,9 +366,9 @@ func (d *Definition) Init(ctx context.Context, cfg datasource.Config) error {
 	}
 	// Parse every template before starting large downloads. Setup-only
 	// sources can stay lazy when the namespace is reused.
-	for kind, ds := range timed {
-		if err := ds.Prepare(ctx); err != nil {
-			return fmt.Errorf("preparing %s: %w", kind, err)
+	for name, prepare := range timed {
+		if err := prepare(); err != nil {
+			return fmt.Errorf("preparing %s: %w", name, err)
 		}
 	}
 	return nil
