@@ -91,6 +91,9 @@ func TestInvalidWorkloadFailsAtParse(t *testing.T) {
 	for _, tc := range []struct {
 		name, src string
 	}{
+		{"qps", "[workload.query.bad]\nqps = inf"},
+		{"wps", "[workload.upsert.bad]\nwps = -1"},
+		{"concurrency", "[workload.query.bad]\nconcurrency = -1"},
 		{"distribution", `
 [workload.query.ok]
 template = "{}"

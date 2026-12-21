@@ -3,7 +3,6 @@ package bench
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,9 +12,11 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/turbopuffer/tpuf-benchmark/pkg/output"
+	"github.com/turbopuffer/tpuf-benchmark/pkg/runner"
 	"github.com/turbopuffer/turbopuffer-go"
 	"github.com/turbopuffer/turbopuffer-go/option"
 	"golang.org/x/exp/rand"
+	"golang.org/x/sync/errgroup"
 	"gonum.org/v1/gonum/stat/distuv"
 )
 
@@ -175,132 +176,98 @@ func Run(
 		}
 	}()
 
-	if def.Sequential {
-		for _, ref := range def.WorkloadOrder {
-			benchTask.Detailf("running %s workload %q for %s", ref.Kind, ref.Name, def.Duration)
-			reporter.StartWorkload(ref)
-			err := runWorkloads(ctx, def, []WorkloadRef{ref}, namespaces, sizes, reporter, benchTask, logger)
-			reporter.EndWorkload(ref)
-			if err != nil {
-				return err
-			}
-			if ctx.Err() != nil {
-				break
-			}
-		}
-	} else {
-		if err := runWorkloads(ctx, def, def.WorkloadOrder, namespaces, sizes, reporter, benchTask, logger); err != nil {
-			return err
-		}
+	if err := runWorkloads(ctx, def, namespaces, sizes, reporter, benchTask); err != nil {
+		return err
 	}
-
 	logger.NextStage(output.StageDone)
 	return nil
 }
 
-// runWorkloads runs the given workloads in parallel for the definition's
-// duration, or until the context is canceled.
+// Each TOML workload has its own rate and concurrency budget. The shared
+// runner schedules the requests and drains them before the workload ends.
 func runWorkloads(
 	ctx context.Context,
 	def *Definition,
-	workloads []WorkloadRef,
 	namespaces []*Namespace,
 	sizes []int,
 	reporter *Reporter,
-	benchTask *output.TaskProgress,
-	logger *output.Logger,
+	task *output.TaskProgress,
 ) error {
-	// On error, stop the workers that were already started before waiting.
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if def.Duration > 0 {
-		go func() {
-			select {
-			case <-ctx.Done():
-			case <-time.After(def.Duration):
-				benchTask.Detailf("benchmark duration of %s has elapsed, shutting down", def.Duration)
-				cancel()
+	group, ctx := errgroup.WithContext(ctx)
+	if def.Sequential {
+		group.SetLimit(1)
+	}
+	for _, ref := range def.WorkloadOrder {
+		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		}()
+			err := runWorkload(ctx, def, ref, namespaces, sizes, reporter, task)
+			if err != nil {
+				return fmt.Errorf("%s workload %q: %w", ref.Kind, ref.Name, err)
+			}
+			return nil
+		})
+	}
+	return group.Wait()
+}
+
+func runWorkload(
+	ctx context.Context,
+	def *Definition,
+	ref WorkloadRef,
+	namespaces []*Namespace,
+	sizes []int,
+	reporter *Reporter,
+	task *output.TaskProgress,
+) error {
+	schedule := runner.Schedule{Duration: def.Duration}
+	var send func(context.Context, runner.Arrival) error
+	switch ref.Kind {
+	case WorkloadKindQuery:
+		w := def.Workloads.Query[ref.Name]
+		selectNamespace, err := querySelector(sizes, w)
+		if err != nil {
+			return err
+		}
+		schedule.QueriesPerSecond, schedule.Workers = w.QPS, w.Concurrency
+		task.Detailf("query %q: %.2f QPS (%s distribution)", ref.Name, w.QPS, w.QueryDistribution)
+		send = func(ctx context.Context, a runner.Arrival) error {
+			i := selectNamespace()
+			ns := namespaces[i]
+			perf, _, err := ns.Query(ctx, w.MaxRetries, w.QueryTemplate)
+			if err != nil {
+				return err
+			}
+			if perf == nil {
+				return fmt.Errorf("query namespace %s not found", ns.ID())
+			}
+			return reporter.ReportQuery(ref.Name, ns.ID(), sizes[i], time.Since(a.Due), perf)
+		}
+	case WorkloadKindUpsert:
+		w := def.Workloads.Upsert[ref.Name]
+		order := rand.Perm(len(namespaces))
+		schedule.UpdatesPerSecond, schedule.Workers = w.WPS/float64(w.UpsertBatchSize), w.Concurrency
+		task.Detailf("upsert %q: %.2f documents/s in batches of %d", ref.Name, w.WPS, w.UpsertBatchSize)
+		send = func(ctx context.Context, a runner.Arrival) error {
+			ns := namespaces[order[a.Sequence%len(order)]]
+			_, size, err := ns.Upsert(ctx, w.UpsertBatchSize, w.DocumentTemplate, w.UpsertTemplate)
+			if err != nil {
+				return err
+			}
+			return reporter.ReportUpsert(ref.Name, ns.ID(), w.UpsertBatchSize, size, time.Since(a.Due))
+		}
+	default:
+		return fmt.Errorf("unknown workload kind %q", ref.Kind)
 	}
 
-	for _, ref := range workloads {
-		switch ref.Kind {
-		case WorkloadKindQuery:
-			queryWorkloadName, queryWorkload := ref.Name, def.Workloads.Query[ref.Name]
-			// Generate query load.
-			queryLoad, err := generateQueryLoad(ctx, sizes, queryWorkload, benchTask)
-			if err != nil {
-				return fmt.Errorf("failed to generate query load: %w", err)
-			}
-			for range queryWorkload.Concurrency {
-				wg.Go(func() {
-					for {
-						select {
-						case <-ctx.Done():
-							return
-						case idx := <-queryLoad:
-							ns, size := namespaces[idx], sizes[idx]
-							performance, clientTime, err := ns.Query(ctx, queryWorkload.MaxRetries, queryWorkload.QueryTemplate)
-							if err != nil {
-								if !errors.Is(err, context.Canceled) {
-									logger.Errorf("error querying namespace %s: %v", ns.ID(), err)
-								}
-								return
-							} else if performance != nil {
-								reporter.ReportQuery(
-									queryWorkloadName,
-									ns.ID(),
-									size,
-									clientTime,
-									performance,
-								)
-							}
-						}
-					}
-				})
-			}
-		case WorkloadKindUpsert:
-			upsertWorkloadName, upsertWorkload := ref.Name, def.Workloads.Upsert[ref.Name]
-			// Generate upsert load.
-			upsertLoad, err := generateUpsertLoad(ctx, len(namespaces), upsertWorkload, benchTask)
-			if err != nil {
-				return fmt.Errorf("failed to generate upsert load: %w", err)
-			}
-			for range upsertWorkload.Concurrency {
-				wg.Go(func() {
-					for {
-						select {
-						case <-ctx.Done():
-							return
-						case idx := <-upsertLoad:
-							ns := namespaces[idx.NamespaceIndex]
-							took, totalBytes, err := ns.Upsert(ctx, idx.NumDocs, upsertWorkload.DocumentTemplate, upsertWorkload.UpsertTemplate)
-							if err != nil {
-								if !errors.Is(err, context.Canceled) {
-									logger.Errorf("error upserting documents to namespace %s: %v", ns.ID(), err)
-								}
-								return
-							}
-							reporter.ReportUpsert(
-								upsertWorkloadName,
-								ns.ID(),
-								idx.NumDocs,
-								totalBytes,
-								took,
-							)
-						}
-					}
-				})
-			}
-		default:
-			return fmt.Errorf("unknown workload kind %q", ref.Kind)
-		}
-	}
-	wg.Wait()
-	return nil
+	reporter.StartWorkload(ref)
+	stats, err := schedule.Run(ctx, send)
+	reporter.EndWorkload(ref)
+	task.Detailf("%s %q: %d planned, %d sent, %d skipped (%d busy, %d late) in %s",
+		ref.Kind, ref.Name, stats.Planned, stats.Sent, stats.SkippedBusy+stats.SkippedLate,
+		stats.SkippedBusy, stats.SkippedLate, stats.Elapsed)
+	return err
 }
 
 // purgeCache purges the cache of all the given namespaces.
@@ -469,22 +436,9 @@ func waitForIndexing(ctx context.Context, task *output.TaskProgress, namespaces 
 	return nil
 }
 
-// generateQueryLoad generates the query load for the benchmark across a set of
-// `n` namespaces.
-// Distribution-dependent.
-func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWorkload, task *output.TaskProgress) (<-chan int, error) {
-	queries := make(chan int)
-
-	// If the QPS is 0, never send any queries
-	qps := queryWorkload.QPS
-	if qps <= 0 {
-		go func() {
-			<-ctx.Done()
-			close(queries)
-		}()
-		return queries, nil
-	}
-
+// querySelector chooses from non-empty active namespaces. Access to a
+// stateful distribution, such as round robin, is serialized across workers.
+func querySelector(sizes []int, queryWorkload *QueryWorkload) (func() int, error) {
 	// Randomize the order of the namespaces, i.e.
 	// decorrelate the query distribution from the size of the namespace
 	indexes := make([]int, 0, len(sizes))
@@ -501,7 +455,10 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 	// It's common that only a subset of the namespaces are active at
 	// a given time. Simulate this here by trimming set of namespaces.
 	activeNamespaces := int(float64(len(indexes)) * queryWorkload.ActiveNamespacePct)
-	indexes = indexes[:activeNamespaces]
+	if len(indexes) == 0 {
+		return nil, fmt.Errorf("no non-empty namespaces to query")
+	}
+	indexes = indexes[:max(1, activeNamespaces)]
 
 	// Build a query distribution which'll determine how queries are
 	// distributed across the namespaces.
@@ -517,89 +474,10 @@ func generateQueryLoad(ctx context.Context, sizes []int, queryWorkload *QueryWor
 		return nil, fmt.Errorf("unsupported query distribution: %s", queryWorkload.QueryDistribution)
 	}
 
-	// Start generating query load in the background
-	interval := time.Duration(float64(time.Second) * (1 / qps))
-	go func() {
-		tkr := time.NewTicker(interval)
-		defer tkr.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				close(queries)
-				return
-			case <-tkr.C:
-				select {
-				case <-ctx.Done():
-					close(queries)
-					return
-				case queries <- indexes[queryDistribution.NextIndex()]:
-				}
-			}
-		}
-	}()
-	task.Detailf("executing queries at %.2f QPS (%s distribution)", qps, queryWorkload.QueryDistribution)
-	return queries, nil
-}
-
-// UpsertLoad is a tuple of a namespace index and the number of documents to upsert.
-type UpsertLoad struct {
-	NamespaceIndex int
-	NumDocs        int
-}
-
-// Generates upsert load for the benchmark across a set of `n` namespaces.
-func generateUpsertLoad(ctx context.Context, n int, upsertWorkload *UpsertWorkload, task *output.TaskProgress) (<-chan UpsertLoad, error) {
-	upserts := make(chan UpsertLoad)
-
-	upsertSize := upsertWorkload.UpsertBatchSize
-
-	// If the upserts per second is 0, never send any upserts
-	if upsertWorkload.WPS <= 0 {
-		go func() {
-			<-ctx.Done()
-			close(upserts)
-		}()
-		return upserts, nil
-	}
-
-	// Randomize the order of the namespaces, i.e.
-	// decorrelate the upsert distribution from the size of the namespace
-	indexes := rand.Perm(n)
-
-	// Every interval, increment the number of pending upserts.
-	// If the number of pending upserts exceeds the minimum batch
-	// size, send an upsert request to a random namespace.
-	go func() {
-		var (
-			pendingUpserts int
-			nextTarget     int
-			tkr            = time.NewTicker(time.Second)
-		)
-		defer tkr.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				close(upserts)
-				return
-			case <-tkr.C:
-				pendingUpserts += int(upsertWorkload.WPS)
-				for pendingUpserts > upsertSize {
-					select {
-					case <-ctx.Done():
-						close(upserts)
-						return
-					case upserts <- UpsertLoad{
-						NamespaceIndex: indexes[nextTarget],
-						NumDocs:        upsertSize,
-					}:
-					}
-					pendingUpserts -= upsertSize
-					nextTarget = (nextTarget + 1) % len(indexes)
-				}
-			}
-		}
-	}()
-	task.Detailf("writing %d document(s) per second across all namespaces", int(upsertWorkload.WPS))
-	task.Detailf("upsert batch size: %d doc(s) per batch", upsertWorkload.UpsertBatchSize)
-	return upserts, nil
+	var mu sync.Mutex
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return indexes[queryDistribution.NextIndex()]
+	}, nil
 }

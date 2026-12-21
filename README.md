@@ -53,7 +53,15 @@ sequential = true
 # ...
 ```
 
-Each workload's throughput is then computed over the time it ran.
+Each workload has its own concurrency limit. The CLI uses the shared
+[runner](pkg/runner) to schedule queries at `qps` and upsert batches at
+`wps / upsert_batch_size` per second. The log counts requests skipped
+because all workers were busy or dispatch was late.
+
+Client latency starts at the scheduled arrival and includes request
+preparation. Throughput uses each workload’s elapsed time, including
+time spent finishing its last requests. A request error after SDK retries
+stops the run.
 
 ### Public passage vectors
 
