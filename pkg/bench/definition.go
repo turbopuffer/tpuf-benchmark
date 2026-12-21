@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"strings"
+	"sync/atomic"
 	"text/template"
 	"time"
 
@@ -173,6 +174,10 @@ type QueryWorkload struct {
 	QPS         float64         `toml:"qps"`
 	Concurrency int             `toml:"concurrency,omitempty"`
 	MaxRetries  int             `toml:"max_retries,omitempty"`
+	// Batch runs back-to-back batches of Concurrency queries against one
+	// namespace, waiting for each batch to finish before starting the next.
+	// Queries in a batch share the same {{ batch_id }}. QPS is ignored.
+	Batch bool `toml:"batch,omitempty"`
 	// ActiveNamespacePct is the percentage of namespaces that will be queried.
 	// Defaults to 1.0 (i.e. all namespaces).
 	ActiveNamespacePct float64 `toml:"active_namespace_pct,omitempty"`
@@ -184,6 +189,13 @@ type QueryWorkload struct {
 	// QueryParetoAlpha is the alpha parameter for the Pareto distribution of
 	// queries.
 	QueryParetoAlpha float64 `toml:"query_pareto_alpha,omitempty"`
+
+	batchID atomic.Uint64
+}
+
+func (w *QueryWorkload) nextBatchID() {
+	// Fit in 53 bits so JSON consumers parse it exactly.
+	w.batchID.Store(rand.Uint64N(1 << 53))
 }
 
 func (w *QueryWorkload) ensureDefaults() {
@@ -335,7 +347,15 @@ func (d *Definition) Init(ctx context.Context, cfg datasource.Config) error {
 		return fmt.Errorf("parsing setup templates: %w", err)
 	}
 	for name, workload := range d.Workloads.Query {
-		if err := initTemplates(workload.Datasource, &workload.QueryTemplate); err != nil {
+		workload.nextBatchID()
+		funcs := makeFuncMap(ctx, getDatasource(workload.Datasource))
+		funcs["batch_id"] = func() uint64 {
+			if workload.Batch {
+				return workload.batchID.Load()
+			}
+			return rand.Uint64N(1 << 53)
+		}
+		if err := workload.QueryTemplate.parse(funcs); err != nil {
 			return fmt.Errorf("parsing query workload %q template: %w", name, err)
 		}
 	}
