@@ -17,6 +17,32 @@ import (
 	"github.com/turbopuffer/turbopuffer-go/option"
 )
 
+func TestUpsertTemplateRequiresOneBatch(t *testing.T) {
+	for _, src := range []string{`{"upsert_rows":[]}`, `[{{.UpsertBatchPlaceholder}},{{.UpsertBatchPlaceholder}}]`} {
+		tmpl, err := NewTemplate(src, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := splitUpsertTemplate(tmpl); err == nil {
+			t.Fatalf("accepted invalid upsert template %s", src)
+		}
+	}
+}
+
+func TestSmallSetupBuffer(t *testing.T) {
+	doc := template.Must(template.New("").Parse(`{"id":1}`))
+	var rows int
+	for block := range prerenderTemplateBuffers(t.Context(), doc, 4, 5) {
+		rows += len(block.Offsets)
+		if block.err != nil || cap(block.Buffer) > 1<<20 {
+			t.Fatalf("small setup allocated %d bytes, err %v", cap(block.Buffer), block.err)
+		}
+	}
+	if rows != 5 {
+		t.Fatalf("rendered %d rows, want 5", rows)
+	}
+}
+
 func TestSetupReturnsDocumentSourceError(t *testing.T) {
 	unavailable := errors.New("vector cache unavailable")
 	doc, err := NewTemplate(`{"vector":{{vector}}}`, template.FuncMap{

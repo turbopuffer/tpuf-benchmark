@@ -136,6 +136,9 @@ func splitUpsertTemplate(t Template) ([]byte, []byte, error) {
 	if !ok {
 		return nil, nil, errors.New("upsert template is missing .UpsertBatchPlaceholder")
 	}
+	if bytes.Contains(after, []byte(marker)) {
+		return nil, nil, errors.New("upsert template must contain exactly one .UpsertBatchPlaceholder")
+	}
 	return before, after, nil
 }
 
@@ -250,11 +253,15 @@ func prerenderTemplateBuffers(
 		count atomic.Uint64
 		ch    = make(chan prerenderedBuffer)
 	)
-	for range min(uint64(concurrency), maxDocs) {
+	workers := min(uint64(concurrency), maxDocs)
+	for range workers {
 		wg.Go(func() {
 			var buf bytes.Buffer
 			var offsets []int
-			buf.Grow(maxBytesPer)
+			// Reserve about 4 KiB per expected row for small setups. Large
+			// workloads still preallocate a full batch for each renderer.
+			const rowEstimate = 4 << 10
+			buf.Grow(int(min(maxDocs/workers, maxBytesPer/rowEstimate)) * rowEstimate)
 
 			flushBuf := func() prerenderedBuffer {
 				pb := prerenderedBuffer{
@@ -287,8 +294,9 @@ func prerenderTemplateBuffers(
 				}
 			}
 			if ctx.Err() == nil && buf.Len() > 0 {
+				// No further writes, so the last block can transfer ownership.
 				select {
-				case ch <- flushBuf():
+				case ch <- prerenderedBuffer{Buffer: buf.Bytes(), Offsets: offsets}:
 				case <-ctx.Done():
 					return
 				}
