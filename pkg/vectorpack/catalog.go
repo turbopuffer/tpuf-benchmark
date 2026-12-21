@@ -1,4 +1,11 @@
 // Package vectorpack reads a reproducible split of public passage embeddings.
+//
+// Cohere MS MARCO v2.1 passage embeddings are available under Apache 2.0.
+// https://huggingface.co/datasets/CohereLabs/msmarco-v2.1-embed-english-v3#license
+//
+// Sherlock-Comms Qwen3 embeddings derive from English Wikipedia © its authors.
+// The vectors and adaptations use CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
+// https://huggingface.co/datasets/Sherlock-Comms/wikipedia-en-2026-07-01-qwen3-embed-4b
 package vectorpack
 
 const (
