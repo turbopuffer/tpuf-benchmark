@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/RaduBerinde/tdigest"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/turbopuffer/tpuf-benchmark/pkg/output"
+	"github.com/turbopuffer/tpuf-benchmark/pkg/runner"
 	"github.com/turbopuffer/turbopuffer-go"
 )
 
@@ -40,14 +40,14 @@ type benchmarkingData struct {
 // queryReportEntry holds report data for one cache temperature tier.
 type queryReportEntry struct {
 	cacheTemperature string
-	count            int64
+	count            int
 	throughput       float64
 	latencies        latencyPercentiles
 }
 
 // upsertReportEntry holds report data for upserts.
 type upsertReportEntry struct {
-	numRequests  int64
+	numRequests  int
 	numDocuments int64
 	totalBytes   int64
 	throughput   float64
@@ -56,27 +56,29 @@ type upsertReportEntry struct {
 
 // latencyPercentiles holds latency percentile values in milliseconds.
 type latencyPercentiles struct {
-	min int64
-	p10 int64
-	p25 int64
-	p50 int64
-	p75 int64
-	p90 int64
-	p95 int64
-	p99  int64
-	p999 int64
-	max  int64
+	Min  int64 `json:"min"`
+	P10  int64 `json:"p10"`
+	P25  int64 `json:"p25"`
+	P50  int64 `json:"p50"`
+	P75  int64 `json:"p75"`
+	P90  int64 `json:"p90"`
+	P95  int64 `json:"p95"`
+	P99  int64 `json:"p99"`
+	P999 int64 `json:"p999"`
+	Max  int64 `json:"max"`
 }
 
 // queryWorkloadMetrics holds per-cache-temperature histograms for a single
 // named query workload.
 type queryWorkloadMetrics struct {
 	latencies map[CacheTemperature]*metricsReporter
+	combined  *metricsReporter
 }
 
 func newQueryWorkloadMetrics() *queryWorkloadMetrics {
 	m := &queryWorkloadMetrics{
 		latencies: make(map[CacheTemperature]*metricsReporter),
+		combined:  newMetricsReporter(),
 	}
 	for _, temp := range AllCacheTemperatures() {
 		m.latencies[temp] = newMetricsReporter()
@@ -100,74 +102,42 @@ func newUpsertWorkloadMetrics() *upsertWorkloadMetrics {
 	}
 }
 
-// metricsReporter tracks latency samples using a t-digest for bounded-memory
-// percentile estimation. It maintains two digests: one for the current
-// reporting window and one cumulative (all-time).
+// metricsReporter keeps separate rolling and cumulative windows.
 type metricsReporter struct {
-	window          tdigest.Builder
-	cumulative      tdigest.Builder
-	windowCount     int64
-	cumulativeCount int64
+	window, cumulative *runner.Metrics
 }
 
-const tdigestDelta = 128
-
-// promHistogramBuckets defines 64 logarithmically-spaced bucket boundaries
-// (0.5ms – 60s) for the Prometheus histogram metrics emitted by the Collector.
 var promHistogramBuckets = prometheus.ExponentialBucketsRange(0.5, 60000, 128)
 
 func newMetricsReporter() *metricsReporter {
-	return &metricsReporter{
-		window:     tdigest.MakeBuilder(tdigestDelta),
-		cumulative: tdigest.MakeBuilder(tdigestDelta),
+	return &metricsReporter{runner.NewStreamingMetrics(), runner.NewStreamingMetrics()}
+}
+
+func (m *metricsReporter) record(x runner.Sample) {
+	m.window.Record(x)
+	m.cumulative.Record(x)
+}
+
+func (m *metricsReporter) period(allPeriods bool) *runner.Metrics {
+	if allPeriods {
+		return m.cumulative
 	}
+	return m.window
 }
 
-// Record adds a single latency observation in milliseconds.
-func (m *metricsReporter) Record(ms float64) {
-	m.window.Add(ms, 1)
-	m.cumulative.Add(ms, 1)
-	m.windowCount++
-	m.cumulativeCount++
-}
-
-// ResetWindow resets the window digest and count, leaving cumulative intact.
-func (m *metricsReporter) ResetWindow() {
-	m.window.Reset()
-	m.windowCount = 0
-}
-
-// WindowPercentiles returns latencyPercentiles from the window digest.
-func (m *metricsReporter) WindowPercentiles() latencyPercentiles {
-	if m.windowCount == 0 {
-		return latencyPercentiles{}
-	}
-	d := m.window.Digest()
-	return percentilesFromDigest(&d)
-}
-
-// Percentiles returns latencyPercentiles from the cumulative digest.
-func (m *metricsReporter) Percentiles() latencyPercentiles {
-	if m.cumulativeCount == 0 {
-		return latencyPercentiles{}
-	}
-	d := m.cumulative.Digest()
-	return percentilesFromDigest(&d)
-}
-
-// percentilesFromDigest extracts the standard percentile set from a TDigest.
-func percentilesFromDigest(d *tdigest.TDigest) latencyPercentiles {
+// Preserve integer milliseconds in existing reports. Truncate only at output.
+func percentiles(m *runner.Metrics) latencyPercentiles {
 	return latencyPercentiles{
-		min: int64(d.Quantile(0.0)),
-		p10: int64(d.Quantile(0.10)),
-		p25: int64(d.Quantile(0.25)),
-		p50: int64(d.Quantile(0.50)),
-		p75: int64(d.Quantile(0.75)),
-		p90: int64(d.Quantile(0.90)),
-		p95: int64(d.Quantile(0.95)),
-		p99:  int64(d.Quantile(0.99)),
-		p999: int64(d.Quantile(0.999)),
-		max:  int64(d.Quantile(1.0)),
+		Min:  int64(m.Quantile(0)),
+		P10:  int64(m.Quantile(.10)),
+		P25:  int64(m.Quantile(.25)),
+		P50:  int64(m.Quantile(.50)),
+		P75:  int64(m.Quantile(.75)),
+		P90:  int64(m.Quantile(.90)),
+		P95:  int64(m.Quantile(.95)),
+		P99:  int64(m.Quantile(.99)),
+		P999: int64(m.Quantile(.999)),
+		Max:  int64(m.Quantile(1)),
 	}
 }
 
@@ -197,9 +167,7 @@ type Reporter struct {
 	ingestIndexedDuration time.Duration // zero if wait_for_indexing is false
 	waitedForIndexing     bool
 
-	// Time span over which each workload ran. Only populated when workloads
-	// run sequentially, so that throughput is computed over the time each
-	// workload actually ran rather than over the whole benchmark.
+	// Each workload drains independently, even when running in parallel.
 	workloadSpans map[WorkloadRef]*workloadSpan
 
 	// Prometheus histogram metrics for latency tracking.
@@ -267,6 +235,8 @@ func StartReporter(def *Definition, outputDir string, logger *output.Logger) (*R
 		}
 	}
 
+	r.firstReportTime = time.Now()
+	r.lastReportTime = r.firstReportTime
 	return r, nil
 }
 
@@ -313,14 +283,33 @@ func (r *Reporter) ReportQuery(
 	clientDuration time.Duration,
 	performance *turbopuffer.QueryPerformance,
 ) error {
+	x := querySample(performance)
+	x.Client = float64(clientDuration) / float64(time.Millisecond)
+	return r.reportQuery(workload, namespace, size, x)
+}
+
+func querySample(p *turbopuffer.QueryPerformance) runner.Sample {
+	return runner.Sample{
+		Success: true, Cache: string(p.CacheTemperature),
+		Server: float64(p.ServerTotalMs), Exhaustive: p.ExhaustiveSearchCount,
+	}
+}
+
+func (r *Reporter) reportQuery(workload, namespace string, size int, x runner.Sample) error {
 	r.Lock()
 	defer r.Unlock()
 
+	temp := CacheTemperature(x.Cache)
+	if x.Success && !temp.Valid() {
+		return fmt.Errorf("unknown query cache temperature %q", temp)
+	}
 	qm := r.getOrCreateQueryMetrics(workload)
-	temp := CacheTemperature(performance.CacheTemperature)
-	ms := float64(clientDuration.Milliseconds())
-	qm.latencies[temp].Record(ms)
-	r.promQueryHist.WithLabelValues(workload, string(temp)).Observe(ms)
+	qm.combined.record(x)
+	if !x.Success {
+		return nil
+	}
+	qm.latencies[temp].record(x)
+	r.promQueryHist.WithLabelValues(workload, string(temp)).Observe(x.Client)
 
 	if r.queriesCSV != nil {
 		if err := r.queriesCSV.Write([]string{
@@ -328,9 +317,9 @@ func (r *Reporter) ReportQuery(
 			namespace,
 			strconv.FormatInt(int64(size), 10),
 			string(temp),
-			strconv.FormatInt(clientDuration.Milliseconds(), 10),
-			strconv.FormatInt(performance.ServerTotalMs, 10),
-			strconv.FormatInt(performance.ExhaustiveSearchCount, 10),
+			strconv.FormatInt(int64(x.Client), 10),
+			strconv.FormatInt(int64(x.Server), 10),
+			strconv.FormatInt(x.Exhaustive, 10),
 		}); err != nil {
 			return fmt.Errorf("failed to write query to queries.csv: %w", err)
 		}
@@ -348,13 +337,23 @@ func (r *Reporter) ReportUpsert(
 	totalBytes int,
 	clientDuration time.Duration,
 ) error {
+	return r.reportUpsert(workload, namespace, numDocuments, runner.Sample{
+		Success: true, Write: true, Bytes: totalBytes,
+		Client: float64(clientDuration) / float64(time.Millisecond),
+	})
+}
+
+func (r *Reporter) reportUpsert(workload, namespace string, numDocuments int, x runner.Sample) error {
 	r.Lock()
 	defer r.Unlock()
 
 	um := r.getOrCreateUpsertMetrics(workload)
-	ms := float64(clientDuration.Milliseconds())
-	um.latencies.Record(ms)
-	r.promUpsertHist.WithLabelValues(workload).Observe(ms)
+	um.latencies.record(x)
+	if !x.Success {
+		return nil
+	}
+	r.promUpsertHist.WithLabelValues(workload).Observe(x.Client)
+	totalBytes := x.Bytes
 	um.windowDocs += int64(numDocuments)
 	um.windowBytes += int64(totalBytes)
 	um.cumulativeDocs += int64(numDocuments)
@@ -366,7 +365,7 @@ func (r *Reporter) ReportUpsert(
 			namespace,
 			strconv.FormatInt(int64(numDocuments), 10),
 			strconv.FormatInt(int64(totalBytes), 10),
-			strconv.FormatInt(clientDuration.Milliseconds(), 10),
+			strconv.FormatInt(int64(x.Client), 10),
 		}); err != nil {
 			return fmt.Errorf("failed to write upsert to upserts.csv: %w", err)
 		}
@@ -396,6 +395,13 @@ func (r *Reporter) EndWorkload(ref WorkloadRef) {
 	if span, ok := r.workloadSpans[ref]; ok {
 		span.end = time.Now()
 	}
+}
+
+// Use the runner's clock for the final rate, including any outstanding requests.
+func (r *Reporter) finishWorkload(ref WorkloadRef, stats runner.RunStats) {
+	r.Lock()
+	defer r.Unlock()
+	r.workloadSpans[ref] = &workloadSpan{start: stats.Start, end: stats.Start.Add(stats.Elapsed)}
 }
 
 // cumulativeDuration returns the duration over which to compute the
@@ -441,7 +447,7 @@ func (r *Reporter) Stop() error {
 	r.logReport(reportData)
 
 	if r.outputDir != "" {
-		finalReport := r.generateJSONReport(dur)
+		finalReport := r.generateJSONReport(reportData)
 		f, err := os.Create(fmt.Sprintf("%s/report.json", r.outputDir))
 		if err != nil {
 			return fmt.Errorf("failed to create report.json: %w", err)
@@ -478,69 +484,35 @@ func (r *Reporter) buildReportData(allPeriods bool, dur time.Duration) benchmark
 		if allPeriods {
 			dur = r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindQuery, Name: workload}, dur)
 		}
-		var entries []queryReportEntry
-		combined := tdigest.MakeBuilder(tdigestDelta)
-		var combinedCount int64
-		for _, temp := range AllCacheTemperatures() {
-			m := qm.latencies[temp]
-			entry := queryReportEntry{
-				cacheTemperature: string(temp),
-			}
-			if allPeriods {
-				if m.cumulativeCount > 0 {
-					entry.count = m.cumulativeCount
-					entry.throughput = float64(m.cumulativeCount) / dur.Seconds()
-					entry.latencies = m.Percentiles()
-					d := m.cumulative.Digest()
-					combined.Merge(&d)
-					combinedCount += m.cumulativeCount
-				}
-			} else {
-				if m.windowCount > 0 {
-					entry.count = m.windowCount
-					entry.throughput = float64(m.windowCount) / dur.Seconds()
-					entry.latencies = m.WindowPercentiles()
-					d := m.window.Digest()
-					combined.Merge(&d)
-					combinedCount += m.windowCount
-				}
-			}
-			entries = append(entries, entry)
-		}
-		if combinedCount > 0 {
-			d := combined.Digest()
-			entries = append(entries, queryReportEntry{
-				cacheTemperature: "combined",
-				count:            combinedCount,
-				throughput:       float64(combinedCount) / dur.Seconds(),
-				latencies:        percentilesFromDigest(&d),
+		add := func(temp string, m *runner.Metrics) {
+			data.queryReports[workload] = append(data.queryReports[workload], queryReportEntry{
+				cacheTemperature: temp, count: m.Success,
+				throughput: runner.Throughput(m.Success, dur.Seconds()),
+				latencies:  percentiles(m),
 			})
 		}
-		data.queryReports[workload] = entries
+		for _, temp := range AllCacheTemperatures() {
+			add(string(temp), qm.latencies[temp].period(allPeriods))
+		}
+		if combined := qm.combined.period(allPeriods); combined.Success > 0 {
+			add("combined", combined)
+		}
 	}
 
 	for workload, um := range r.upsertMetrics {
+		m := um.latencies.period(allPeriods)
+		if m.Success == 0 {
+			continue
+		}
+		duration, docs, bytes := dur, um.windowDocs, um.windowBytes
 		if allPeriods {
-			dur := r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindUpsert, Name: workload}, dur)
-			if um.latencies.cumulativeCount > 0 {
-				data.upsertReports[workload] = &upsertReportEntry{
-					numRequests:  um.latencies.cumulativeCount,
-					numDocuments: um.cumulativeDocs,
-					totalBytes:   um.cumulativeBytes,
-					throughput:   float64(um.latencies.cumulativeCount) / dur.Seconds(),
-					latencies:    um.latencies.Percentiles(),
-				}
-			}
-		} else {
-			if um.latencies.windowCount > 0 {
-				data.upsertReports[workload] = &upsertReportEntry{
-					numRequests:  um.latencies.windowCount,
-					numDocuments: um.windowDocs,
-					totalBytes:   um.windowBytes,
-					throughput:   float64(um.latencies.windowCount) / dur.Seconds(),
-					latencies:    um.latencies.WindowPercentiles(),
-				}
-			}
+			duration = r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindUpsert, Name: workload}, dur)
+			docs, bytes = um.cumulativeDocs, um.cumulativeBytes
+		}
+		data.upsertReports[workload] = &upsertReportEntry{
+			numRequests: m.Success, numDocuments: docs, totalBytes: bytes,
+			throughput: runner.Throughput(m.Success, duration.Seconds()),
+			latencies:  percentiles(m),
 		}
 	}
 
@@ -552,10 +524,6 @@ func (r *Reporter) buildReportData(allPeriods bool, dur time.Duration) benchmark
 func (r *Reporter) maybePrintReport() {
 	now := time.Now()
 	if time.Since(r.lastReportTime) < r.printInterval {
-		return
-	} else if r.firstReportTime.IsZero() {
-		r.firstReportTime = now
-		r.lastReportTime = now
 		return
 	}
 
@@ -573,12 +541,13 @@ func (r *Reporter) maybePrintReport() {
 
 	// Advance the reporting window.
 	for _, qm := range r.queryMetrics {
+		qm.combined.window.Reset()
 		for _, m := range qm.latencies {
-			m.ResetWindow()
+			m.window.Reset()
 		}
 	}
 	for _, um := range r.upsertMetrics {
-		um.latencies.ResetWindow()
+		um.latencies.window.Reset()
 		um.windowDocs = 0
 		um.windowBytes = 0
 	}
@@ -635,7 +604,7 @@ func logUpsertReports(w io.Writer, p string, reports map[string]*upsertReportEnt
 func formatLatencies(l latencyPercentiles) string {
 	return fmt.Sprintf(
 		"min=%dms, p50=%dms, p90=%dms, p99=%dms, p99.9=%dms, max=%dms",
-		l.min, l.p50, l.p90, l.p99, l.p999, l.max,
+		l.Min, l.P50, l.P90, l.P99, l.P999, l.Max,
 	)
 }
 
@@ -650,7 +619,7 @@ func sortedKeys[V any](m map[string]V) []string {
 }
 
 // generateJSONReport builds the final JSON report from cumulative metrics.
-func (r *Reporter) generateJSONReport(dur time.Duration) map[string]any {
+func (r *Reporter) generateJSONReport(data benchmarkingData) map[string]any {
 	result := make(map[string]any)
 
 	result["benchmark"] = map[string]any{
@@ -674,70 +643,30 @@ func (r *Reporter) generateJSONReport(dur time.Duration) map[string]any {
 	}
 	result["ingest"] = ingest
 
-	// Per-workload query reports.
-	if len(r.queryMetrics) > 0 {
-		queriesMap := make(map[string]any)
-		for _, workload := range sortedKeys(r.queryMetrics) {
-			qm := r.queryMetrics[workload]
-			dur := r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindQuery, Name: workload}, dur)
-			workloadMap := make(map[string]any)
-			combined := newMetricsReporter()
-			for _, temp := range AllCacheTemperatures() {
-				m := qm.latencies[temp]
-				if m.cumulativeCount == 0 {
-					continue
+	if len(data.queryReports) > 0 {
+		queries := make(map[string]any)
+		for workload, entries := range data.queryReports {
+			byTemp := make(map[string]any)
+			for _, entry := range entries {
+				if entry.count > 0 {
+					byTemp[entry.cacheTemperature] = map[string]any{
+						"count": entry.count, "throughput": entry.throughput, "latencies": entry.latencies,
+					}
 				}
-				workloadMap[string(temp)] = metricsToJSON(m, dur)
-				d := m.cumulative.Digest()
-				combined.cumulative.Merge(&d)
-				combined.cumulativeCount += m.cumulativeCount
 			}
-			if combined.cumulativeCount > 0 {
-				workloadMap["combined"] = metricsToJSON(combined, dur)
-			}
-			queriesMap[workload] = workloadMap
+			queries[workload] = byTemp
 		}
-		result["queries"] = queriesMap
+		result["queries"] = queries
 	}
-
-	// Per-workload upsert reports.
-	if len(r.upsertMetrics) > 0 {
-		upsertsMap := make(map[string]any)
-		for _, workload := range sortedKeys(r.upsertMetrics) {
-			um := r.upsertMetrics[workload]
-			dur := r.cumulativeDuration(WorkloadRef{Kind: WorkloadKindUpsert, Name: workload}, dur)
-			if um.latencies.cumulativeCount == 0 {
-				continue
+	if len(data.upsertReports) > 0 {
+		upserts := make(map[string]any)
+		for workload, entry := range data.upsertReports {
+			upserts[workload] = map[string]any{
+				"count": entry.numRequests, "throughput": entry.throughput, "latencies": entry.latencies,
+				"num_documents": entry.numDocuments, "total_bytes": entry.totalBytes,
 			}
-			upsertJSON := metricsToJSON(um.latencies, dur)
-			upsertJSON["num_documents"] = um.cumulativeDocs
-			upsertJSON["total_bytes"] = um.cumulativeBytes
-			upsertsMap[workload] = upsertJSON
 		}
-		result["upserts"] = upsertsMap
+		result["upserts"] = upserts
 	}
-
 	return result
-}
-
-// metricsToJSON converts a metricsReporter's cumulative data into a JSON-friendly map.
-func metricsToJSON(m *metricsReporter, dur time.Duration) map[string]any {
-	d := m.cumulative.Digest()
-	latencies := map[string]int64{
-		"min": int64(d.Quantile(0.0)),
-		"p10": int64(d.Quantile(0.10)),
-		"p25": int64(d.Quantile(0.25)),
-		"p50": int64(d.Quantile(0.50)),
-		"p75": int64(d.Quantile(0.75)),
-		"p90": int64(d.Quantile(0.90)),
-		"p95": int64(d.Quantile(0.95)),
-		"p99":  int64(d.Quantile(0.99)),
-		"p999": int64(d.Quantile(0.999)),
-		"max":  int64(d.Quantile(1.0)),
-	}
-	return map[string]any{
-		"count":      m.cumulativeCount,
-		"throughput": float64(m.cumulativeCount) / dur.Seconds(),
-		"latencies":  latencies,
-	}
 }
