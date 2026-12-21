@@ -16,7 +16,7 @@ func TestDefinition(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if d.IsDir() || filepath.Ext(path) != ".toml" {
 			return nil
 		}
 		t.Log(path)
