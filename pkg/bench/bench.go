@@ -3,6 +3,7 @@ package bench
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -170,13 +171,11 @@ func Run(
 		return fmt.Errorf("failed to start reporter: %w", err)
 	}
 	reporter.SetIngestResult(totalLogicalBytes, ingestDuration, indexedDuration, def.Setup.WaitForIndexing)
-	defer func() {
-		if err := reporter.Stop(); err != nil {
-			logger.Errorf("failed to stop reporter: %v", err)
-		}
-	}()
-
 	if err := runWorkloads(ctx, def, namespaces, sizes, reporter, benchTask); err != nil {
+		// Keep partial CSV samples, but don't publish a successful report.
+		return errors.Join(err, reporter.close())
+	}
+	if err := reporter.Stop(); err != nil {
 		return err
 	}
 	logger.NextStage(output.StageDone)
@@ -239,9 +238,6 @@ func runWorkload(
 			perf, _, err := ns.Query(ctx, w.MaxRetries, w.QueryTemplate)
 			if err != nil {
 				return runner.Sample{}, err
-			}
-			if perf == nil {
-				return runner.Sample{}, fmt.Errorf("query namespace %s not found", ns.ID())
 			}
 			x := querySample(perf)
 			x.Namespace = i

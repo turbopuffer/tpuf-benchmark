@@ -3,6 +3,7 @@ package bench
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -155,11 +156,11 @@ type Reporter struct {
 
 	// Query metrics: one set of per-temperature histograms per workload name.
 	queryMetrics map[string]*queryWorkloadMetrics
-	queriesCSV   *csv.Writer
+	queriesCSV   *csvFile
 
 	// Upsert metrics: one set of counters/histograms per workload name.
 	upsertMetrics map[string]*upsertWorkloadMetrics
-	upsertsCSV    *csv.Writer
+	upsertsCSV    *csvFile
 
 	// Ingest metrics: populated after the setup phase completes.
 	ingestBytes           int64
@@ -188,7 +189,7 @@ func StartReporter(def *Definition, outputDir string, logger *output.Logger) (*R
 			return nil, fmt.Errorf("failed to create output directory: %w", err)
 		}
 		logger.Detailf("no -output-dir specified, using temporary directory: %s", out)
-	} else if out != "" {
+	} else {
 		if _, err := os.Stat(out); err == nil {
 			return nil, fmt.Errorf("output directory already exists: %s", out)
 		}
@@ -216,23 +217,26 @@ func StartReporter(def *Definition, outputDir string, logger *output.Logger) (*R
 			Buckets: promHistogramBuckets,
 		}, []string{"workload"}),
 	}
-	prometheus.MustRegister(r.promQueryHist, r.promUpsertHist)
+	if err := prometheus.Register(r.promQueryHist); err != nil {
+		return nil, err
+	}
+	if err := prometheus.Register(r.promUpsertHist); err != nil {
+		prometheus.Unregister(r.promQueryHist)
+		return nil, err
+	}
 
-	// Create CSV output files.
-	if out != "" {
-		r.queriesCSV, err = createCSV(out, "queries.csv", []string{
-			"workload", "namespace", "size", "cache_temperature",
-			"client_duration_ms", "server_duration_ms", "exhaustive_count",
-		})
-		if err != nil {
-			return nil, err
-		}
-		r.upsertsCSV, err = createCSV(out, "upserts.csv", []string{
-			"workload", "namespace", "num_documents", "request_bytes", "client_duration_ms",
-		})
-		if err != nil {
-			return nil, err
-		}
+	r.queriesCSV, err = createCSV(out, "queries.csv", []string{
+		"workload", "namespace", "size", "cache_temperature",
+		"client_duration_ms", "server_duration_ms", "exhaustive_count",
+	})
+	if err != nil {
+		return nil, errors.Join(err, r.close())
+	}
+	r.upsertsCSV, err = createCSV(out, "upserts.csv", []string{
+		"workload", "namespace", "num_documents", "request_bytes", "client_duration_ms",
+	})
+	if err != nil {
+		return nil, errors.Join(err, r.close())
 	}
 
 	r.firstReportTime = time.Now()
@@ -240,17 +244,30 @@ func StartReporter(def *Definition, outputDir string, logger *output.Logger) (*R
 	return r, nil
 }
 
-// createCSV creates a CSV file with the given headers.
-func createCSV(dir, name string, headers []string) (*csv.Writer, error) {
+type csvFile struct {
+	*csv.Writer
+	file *os.File
+}
+
+func (w *csvFile) close() error {
+	if w == nil {
+		return nil
+	}
+	w.Flush()
+	return errors.Join(w.Error(), w.file.Close())
+}
+
+func createCSV(dir, name string, headers []string) (*csvFile, error) {
 	f, err := os.Create(fmt.Sprintf("%s/%s", dir, name))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create %s: %w", name, err)
 	}
 	w := csv.NewWriter(f)
 	if err := w.Write(headers); err != nil {
+		f.Close()
 		return nil, fmt.Errorf("failed to write header to %s: %w", name, err)
 	}
-	return w, nil
+	return &csvFile{w, f}, nil
 }
 
 // getOrCreateQueryMetrics returns the queryWorkloadMetrics for the given
@@ -429,17 +446,19 @@ func (r *Reporter) SetIngestResult(bytes int64, ingestDuration, indexedDuration 
 	r.waitedForIndexing = waitedForIndexing
 }
 
-// Stop stops the reporter and flushes any remaining data.
-// Should be called at the end of a benchmark run.
+func (r *Reporter) close() error {
+	prometheus.Unregister(r.promQueryHist)
+	prometheus.Unregister(r.promUpsertHist)
+	return errors.Join(r.queriesCSV.close(), r.upsertsCSV.close())
+}
+
+// Stop flushes the CSV files and writes the final report.
 func (r *Reporter) Stop() error {
 	r.Lock()
 	defer r.Unlock()
 
-	if err := flushCSV(r.queriesCSV); err != nil {
-		return fmt.Errorf("failed to flush queries.csv: %w", err)
-	}
-	if err := flushCSV(r.upsertsCSV); err != nil {
-		return fmt.Errorf("failed to flush upserts.csv: %w", err)
+	if err := r.close(); err != nil {
+		return fmt.Errorf("closing benchmark output: %w", err)
 	}
 
 	dur := time.Since(r.firstReportTime)
@@ -452,21 +471,12 @@ func (r *Reporter) Stop() error {
 		if err != nil {
 			return fmt.Errorf("failed to create report.json: %w", err)
 		}
-		defer f.Close()
-		if err := json.NewEncoder(f).Encode(finalReport); err != nil {
+		if err := errors.Join(json.NewEncoder(f).Encode(finalReport), f.Close()); err != nil {
 			return fmt.Errorf("failed to write report.json: %w", err)
 		}
 		r.logger.Detailf("results written to: %s", r.outputDir)
 	}
 	return nil
-}
-
-func flushCSV(w *csv.Writer) error {
-	if w == nil {
-		return nil
-	}
-	w.Flush()
-	return w.Error()
 }
 
 // buildReportData constructs structured report data for logging.

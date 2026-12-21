@@ -14,7 +14,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/turbopuffer/tpuf-benchmark/pkg/output"
 	"github.com/turbopuffer/tpuf-benchmark/pkg/runner"
 	"github.com/turbopuffer/turbopuffer-go"
@@ -98,20 +97,21 @@ func testMixedWorkloads(t *testing.T, sequential, failQuery bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer prometheus.Unregister(reporter.promQueryHist)
-	defer prometheus.Unregister(reporter.promUpsertHist)
 	// Exercise resets of the rolling window during the run.
 	reporter.printInterval = 500 * time.Millisecond
 	start := time.Now()
 	err = runWorkloads(t.Context(), def, []*Namespace{ns}, []int{1}, reporter, logger.Task("test", 1))
-	if stopErr := reporter.Stop(); stopErr != nil {
-		t.Fatal(stopErr)
-	}
 	if failQuery {
+		if closeErr := reporter.close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
 		if err == nil || reads.Load() != 1 || writes.Load() != 0 {
 			t.Fatalf("expected a failed query to stop subsequent workloads, got %d reads, %d writes, %v", reads.Load(), writes.Load(), err)
 		}
 		return
+	}
+	if stopErr := reporter.Stop(); stopErr != nil {
+		t.Fatal(stopErr)
 	}
 	if err != nil || reads.Load() != 2 || writes.Load() != 2 || !strings.Contains(out.String(), "4 planned, 2 sent, 2 skipped (2 busy, 0 late)") {
 		t.Fatalf("reads %d, writes %d, %v: %s", reads.Load(), writes.Load(), err, out.String())
@@ -172,5 +172,35 @@ func testMixedWorkloads(t *testing.T, sequential, failQuery bool) {
 	}
 	if got := report.Upserts["w"]; got.Count != 2 || got.Throughput != 2 || got.Documents != 6 {
 		t.Fatalf("upserts: %+v", got)
+	}
+}
+
+func TestReporterLifecycle(t *testing.T) {
+	start := func() (*Reporter, error) {
+		return StartReporter(&Definition{}, t.TempDir()+"/report", output.NewLogger(io.Discard))
+	}
+	r, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := start(); err == nil {
+		t.Fatal("expected a metrics registration conflict")
+	}
+	// A failed flush must prevent a final report and release both collectors.
+	if err := r.queriesCSV.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Stop(); err == nil {
+		t.Fatal("expected CSV output failure")
+	}
+	if _, err := os.Stat(filepath.Join(r.outputDir, "report.json")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected report after failed flush: %v", err)
+	}
+	next, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Stop(); err != nil {
+		t.Fatal(err)
 	}
 }

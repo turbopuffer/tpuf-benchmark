@@ -230,11 +230,7 @@ func (n *Namespace) queryRaw(ctx context.Context, maxRetries int, body []byte) (
 	start := time.Now()
 	url := fmt.Sprintf("/v2/namespaces/%s/query", n.ID())
 	if err := n.client.Post(ctx, url, body, &response, opts...); err != nil {
-		var apiErr *turbopuffer.Error
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-			return nil, 0, nil
-		}
-		return nil, 0, fmt.Errorf("failed to query namespace: %w", err)
+		return nil, 0, fmt.Errorf("failed to query namespace %s: %w", n.ID(), err)
 	}
 	elapsed := time.Since(start)
 
