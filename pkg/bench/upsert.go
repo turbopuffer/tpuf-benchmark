@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"runtime"
 	"slices"
@@ -14,21 +15,10 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/turbopuffer/tpuf-benchmark/pkg/output"
+	"github.com/turbopuffer/tpuf-benchmark/pkg/runner"
 	"github.com/turbopuffer/turbopuffer-go"
 	"github.com/turbopuffer/turbopuffer-go/option"
-	"golang.org/x/sync/errgroup"
 )
-
-// This file is used to pre-populate turbopuffer namespaces with documents
-// as fast as possible. For large benchmarks, i.e. uploading 100M+ documents,
-// it's not feasible to generate and upload documents in a naive way.
-//
-// Specifically, we:
-// - Pre-render a file with documents, in batches of 1M (keeping track of offsets)
-// - Build requests by slicing the rendered documents file to get certain document
-//   ranges, and then constructing a request with those documents.
-// - Keep going until we've uploaded all the required documents, may need to
-//   pre-render more files.
 
 // setupNamespaces configures all the namespaces we'll be benchmarking with and
 // pre-populates them with data according to the provided flags.
@@ -135,11 +125,18 @@ func setupNamespaces(
 	return namespaces, sizes, nil
 }
 
-// namespacePendingUpserts is a tuple of a namespace and the number of pending
-// upserts for that namespace. Used to keep track of write progress.
-type namespacePendingUpserts struct {
-	Namespace *Namespace
-	Pending   int
+// Split the rendered request once so setup batches can share both slices.
+func splitUpsertTemplate(t Template) ([]byte, []byte, error) {
+	const marker = "__UPSERT_BATCH__"
+	var buf bytes.Buffer
+	if err := t.Execute(&buf, struct{ UpsertBatchPlaceholder string }{marker}); err != nil {
+		return nil, nil, fmt.Errorf("failed to execute upsert template: %w", err)
+	}
+	before, after, ok := bytes.Cut(buf.Bytes(), []byte(marker))
+	if !ok {
+		return nil, nil, errors.New("upsert template is missing .UpsertBatchPlaceholder")
+	}
+	return before, after, nil
 }
 
 // upsertDocumentsToNamespaces upserts documents to the given namespaces, as
@@ -157,69 +154,61 @@ func upsertDocumentsToNamespaces(
 	logger.Detailf("upserting documents to namespaces: %d namespaces, %d sizes", len(namespaces), len(sizes))
 	if len(namespaces) != len(sizes) {
 		return errors.New("namespaces and sizes must be the same length")
-	} else if !slices.IsSorted(sizes) {
-		return errors.New("sizes must be sorted")
 	}
-	pending := make([]namespacePendingUpserts, len(namespaces))
-	for i, ns := range namespaces {
-		pending[i] = namespacePendingUpserts{Namespace: ns, Pending: sizes[i]}
-	}
-
-	var totalUpserts uint64
+	var totalUpserts, maxDocs int
 	for _, size := range sizes {
-		totalUpserts += uint64(size)
+		totalUpserts += size
+		maxDocs = max(maxDocs, size)
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	prerenderedBuffers := prerenderTemplateBuffers(ctx, docTmpl.Template, runtime.GOMAXPROCS(0), totalUpserts)
 	concurrentRequests := min(max(1, setupConcurrency*len(namespaces)), setupConcurrencyMax)
-	task := logger.Task("upserting documents", int(totalUpserts))
+	task := logger.Task("upserting documents", totalUpserts)
 	logger.Detailf("upserting documents with %d concurrent batches\n", concurrentRequests)
 
-	var upsertRequestBuf bytes.Buffer
-	if err := upsertTmpl.Execute(&upsertRequestBuf, struct {
-		UpsertBatchPlaceholder string
-	}{
-		UpsertBatchPlaceholder: string("__UPSERT_BATCH__"),
-	}); err != nil {
-		return fmt.Errorf("failed to execute upsert template: %w", err)
-	}
-	requestPrefix, requestSuffix, ok := bytes.Cut(upsertRequestBuf.Bytes(), []byte("__UPSERT_BATCH__"))
-	if !ok {
-		return errors.New("failed to cut upsert request")
+	requestPrefix, requestSuffix, err := splitUpsertTemplate(upsertTmpl)
+	if err != nil {
+		return err
 	}
 
-	eg, egCtx := errgroup.WithContext(ctx)
-	eg.SetLimit(concurrentRequests)
-
-upsertLoop:
-	for {
+	// Smaller namespaces reuse prefixes of the largest namespace's stream.
+	// Start the renderers with the upload context so a failed write stops them.
+	var buffers <-chan prerenderedBuffer
+	next := func(ctx context.Context, _ int) (runner.Batch, error) {
+		if buffers == nil {
+			buffers = prerenderTemplateBuffers(ctx, docTmpl.Template, runtime.GOMAXPROCS(0), uint64(maxDocs))
+		}
 		var pb prerenderedBuffer
 		var open bool
 		select {
-		case <-egCtx.Done():
-			break upsertLoop
-		case pb, open = <-prerenderedBuffers:
+		case <-ctx.Done():
+			return runner.Batch{}, ctx.Err()
+		case pb, open = <-buffers:
 			if !open {
-				break upsertLoop
+				return runner.Batch{}, io.ErrUnexpectedEOF
 			}
 		}
 		if pb.err != nil {
-			cancel()
-			_ = eg.Wait()
-			return pb.err
+			return runner.Batch{}, pb.err
 		}
-
-		var err error
-		pending, err = writeAcrossNamespaces(egCtx, pb, pending, eg, requestPrefix, requestSuffix, task)
-		if err != nil {
-			return fmt.Errorf("failed to write across namespaces: %w", err)
-		} else if len(pending) == 0 {
-			break
+		write := func(ctx context.Context, i, rows int) error {
+			docs := pb.getNDocuments(rows)
+			_, _, err := namespaces[i].UpsertPrerendered(ctx,
+				[][]byte{requestPrefix, docs, requestSuffix}, option.WithMaxRetries(20))
+			if err != nil {
+				return fmt.Errorf("failed to upsert documents: %w", err)
+			}
+			task.Advance(rows, "upserted %d (%s) documents", rows, humanize.Bytes(uint64(len(docs))))
+			return nil
+		}
+		return runner.Batch{Rows: len(pb.Offsets), Write: write}, nil
+	}
+	_, err = runner.UploadBatches(ctx, sizes, concurrentRequests, next)
+	if buffers != nil {
+		// Wait for renderers to release the template before setup returns.
+		for range buffers {
 		}
 	}
-	return eg.Wait()
+	return err
 }
 
 // prerenderedBuffer holds comma-separated documents or a rendering error.
@@ -239,39 +228,6 @@ func (pb *prerenderedBuffer) getNDocuments(n int) []byte {
 	}
 	// NB: -1 to exclude the trailing comma separator
 	return pb.Buffer[:pb.Offsets[n]-1]
-}
-
-func writeAcrossNamespaces(
-	ctx context.Context,
-	pb prerenderedBuffer,
-	pending []namespacePendingUpserts,
-	eg *errgroup.Group,
-	requestPrefix, requestSuffix []byte,
-	task *output.TaskProgress,
-) ([]namespacePendingUpserts, error) {
-	for len(pending) > 0 && pending[0].Pending == 0 {
-		pending = pending[1:]
-	}
-	for i := range pending {
-		n := min(pending[i].Pending, len(pb.Offsets))
-		ns := pending[i].Namespace
-		docs := pb.getNDocuments(n)
-		eg.Go(func() error {
-			_, _, err := ns.UpsertPrerendered(ctx,
-				[][]byte{requestPrefix, docs, requestSuffix},
-				option.WithMaxRetries(20))
-			if err != nil {
-				return fmt.Errorf("failed to upsert documents: %w", err)
-			}
-			task.Advance(n, "upserted %d (%s) documents", n, humanize.Bytes(uint64(len(docs))))
-			return nil
-		})
-		pending[i].Pending -= n
-	}
-	for len(pending) > 0 && pending[0].Pending == 0 {
-		pending = pending[1:]
-	}
-	return pending, nil
 }
 
 // prerenderTemplateBuffers launches goroutines to prerender the provided
@@ -310,7 +266,7 @@ func prerenderTemplateBuffers(
 				return pb
 			}
 
-			for count.Add(1) <= maxDocs {
+			for ctx.Err() == nil && count.Add(1) <= maxDocs {
 				if buf.Len() > 0 {
 					buf.WriteByte(',')
 				}
@@ -330,7 +286,7 @@ func prerenderTemplateBuffers(
 					}
 				}
 			}
-			if buf.Len() > 0 {
+			if ctx.Err() == nil && buf.Len() > 0 {
 				select {
 				case ch <- flushBuf():
 				case <-ctx.Done():
