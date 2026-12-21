@@ -196,10 +196,19 @@ func upsertDocumentsToNamespaces(
 upsertLoop:
 	for {
 		var pb prerenderedBuffer
+		var open bool
 		select {
 		case <-egCtx.Done():
 			break upsertLoop
-		case pb = <-prerenderedBuffers:
+		case pb, open = <-prerenderedBuffers:
+			if !open {
+				break upsertLoop
+			}
+		}
+		if pb.err != nil {
+			cancel()
+			_ = eg.Wait()
+			return pb.err
 		}
 
 		var err error
@@ -213,8 +222,9 @@ upsertLoop:
 	return eg.Wait()
 }
 
-// prerenderedBuffer is a buffer of prerendered, comma-separated documents.
+// prerenderedBuffer holds comma-separated documents or a rendering error.
 type prerenderedBuffer struct {
+	err    error
 	Buffer []byte
 	// Offsets is a list of byte offsets within the buffer where each document
 	// begins. There are len(Offsets) documents in the buffer.
@@ -284,7 +294,7 @@ func prerenderTemplateBuffers(
 		count atomic.Uint64
 		ch    = make(chan prerenderedBuffer)
 	)
-	for range concurrency {
+	for range min(uint64(concurrency), maxDocs) {
 		wg.Go(func() {
 			var buf bytes.Buffer
 			var offsets []int
@@ -306,7 +316,11 @@ func prerenderTemplateBuffers(
 				}
 				offsets = append(offsets, buf.Len())
 				if err := tmpl.Execute(&buf, nil); err != nil {
-					panic(fmt.Errorf("failed to execute template: %w", err))
+					select {
+					case ch <- prerenderedBuffer{err: fmt.Errorf("rendering document: %w", err)}:
+					case <-ctx.Done():
+					}
+					return
 				}
 				if buf.Len() > maxBytesPer {
 					select {

@@ -310,40 +310,64 @@ func cleanTemplate(tmpl string) string {
 // Init initializes the benchmark definition's templates and datasources, so
 // that the templates are ready to be rendered.
 func (d *Definition) Init(ctx context.Context, cfg datasource.Config) error {
-	datasources := make(map[datasource.Kind]datasource.Source)
-	getDatasource := func(datasourceKind datasource.Kind) datasource.Source {
-		ds, ok := datasources[datasourceKind]
-		if !ok {
-			ds = datasource.Make(ctx, datasourceKind, cfg)
-			datasources[datasourceKind] = ds
-		}
-		return ds
+	cfg.DocumentCount = d.Setup.DocumentCount
+	type preparedSource interface {
+		PreparedFuncs() []string
+		Prepare(context.Context) error
 	}
-	initTemplates := func(datasourceKind datasource.Kind, tmpls ...*Template) error {
-		funcs := makeFuncMap(ctx, getDatasource(datasourceKind))
+	timed := make(map[datasource.Kind]preparedSource)
+	datasources := make(map[datasource.Kind]datasource.Source)
+	initTemplates := func(kind datasource.Kind, workload bool, tmpls ...*Template) error {
+		ds := datasources[kind]
+		if ds == nil {
+			ds = datasource.Make(ctx, kind, cfg)
+			datasources[kind] = ds
+		}
+		funcs := makeFuncMap(ctx, ds)
 		for _, tmpl := range tmpls {
 			if err := tmpl.parse(funcs); err != nil {
 				return err
 			}
 		}
+		// Legacy MS MARCO templates only use streaming functions. Ask the
+		// template parser whether these valid templates need the pinned
+		// helpers, so a comment or literal cannot trigger a large download.
+		if src, ok := ds.(preparedSource); ok && workload && timed[kind] == nil {
+			for _, name := range src.PreparedFuncs() {
+				delete(funcs, name)
+			}
+			for _, tmpl := range tmpls {
+				if _, err := template.New("").Funcs(funcs).Parse(tmpl.raw); err != nil {
+					timed[kind] = src
+					break
+				}
+			}
+		}
 		return nil
 	}
 
-	if err := initTemplates(d.Setup.Datasource,
+	if err := initTemplates(d.Setup.Datasource, false,
 		&d.Setup.DocumentTemplate,
 		&d.Setup.UpsertTemplate); err != nil {
 		return fmt.Errorf("parsing setup templates: %w", err)
 	}
 	for name, workload := range d.Workloads.Query {
-		if err := initTemplates(workload.Datasource, &workload.QueryTemplate); err != nil {
+		if err := initTemplates(workload.Datasource, true, &workload.QueryTemplate); err != nil {
 			return fmt.Errorf("parsing query workload %q template: %w", name, err)
 		}
 	}
 	for name, workload := range d.Workloads.Upsert {
-		if err := initTemplates(workload.Datasource,
+		if err := initTemplates(workload.Datasource, true,
 			&workload.DocumentTemplate,
 			&workload.UpsertTemplate); err != nil {
 			return fmt.Errorf("parsing upsert workload %q templates: %w", name, err)
+		}
+	}
+	// Parse every template before starting large downloads. Setup-only
+	// sources can stay lazy when the namespace is reused.
+	for kind, ds := range timed {
+		if err := ds.Prepare(ctx); err != nil {
+			return fmt.Errorf("preparing %s: %w", kind, err)
 		}
 	}
 	return nil

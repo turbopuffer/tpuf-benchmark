@@ -5,9 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/turbopuffer/tpuf-benchmark/pkg/datasource"
 )
 
 func TestDefinition(t *testing.T) {
@@ -127,5 +129,51 @@ upsert_batch_size = -1
 				t.Fatal("expected an error")
 			}
 		})
+	}
+}
+
+func TestStreamingSourcesStayLazy(t *testing.T) {
+	for _, name := range []string{"vector-knn-1m-hot", "fulltext-100m-2048-hot", "hybrid-100m-2048-hot", "vector-100m-2048-hot"} {
+		t.Run(name, func(t *testing.T) {
+			def, err := ParseDefinition("../../benchmarks/" + name + ".toml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range def.Workloads.Query {
+				w.QueryTemplate.raw += `{{/* msmarco_query wiki_query */}}`
+			}
+			if err := def.Init(t.Context(), datasource.Config{CacheDir: t.TempDir(), CacheOnly: true}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Reusing an existing namespace can bypass both setup writes and warm-up
+// queries. Even then the first timed request must never open the dataset.
+func TestPrepareWorkloadVectors(t *testing.T) {
+	def, err := ParseDefinition("../../benchmarks/vector-100m-512-i8.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	def.Setup = SetupDefinition{Datasource: datasource.DatasourceRandom, DocumentCount: 1}
+	// An ordinary file in place of the cache directory fails before any download.
+	err = def.Init(t.Context(), datasource.Config{CacheDir: "../../go.mod"})
+	if err == nil || !strings.Contains(err.Error(), "CohereMSMarco") {
+		t.Fatalf("expected cache error at initialization, got %v", err)
+	}
+}
+
+func TestParseBeforePreparingVectors(t *testing.T) {
+	def, err := ParseDefinition("../../benchmarks/vector-100m-512-i8.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	def.Workloads.Upsert = map[string]*UpsertWorkload{
+		"bad": {Datasource: datasource.DatasourceRandom, DocumentTemplate: Template{raw: "{{"}},
+	}
+	err = def.Init(t.Context(), datasource.Config{CacheDir: t.TempDir(), CacheOnly: true})
+	if err == nil || !strings.Contains(err.Error(), "parsing upsert") {
+		t.Fatalf("expected template error before opening the cache, got %v", err)
 	}
 }
