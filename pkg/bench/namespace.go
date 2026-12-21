@@ -124,20 +124,10 @@ func (n *Namespace) Upsert(ctx context.Context, numDocs int, docTmpl, upsertTmpl
 		}
 	}
 
-	var upsertBuf bytes.Buffer
-	if err := upsertTmpl.Execute(&upsertBuf, struct {
-		UpsertBatchPlaceholder string
-	}{
-		UpsertBatchPlaceholder: "__UPSERT_BATCH__",
-	}); err != nil {
-		return 0, 0, fmt.Errorf("failed to execute upsert template: %w", err)
+	before, after, err := splitUpsertTemplate(upsertTmpl)
+	if err != nil {
+		return 0, 0, err
 	}
-
-	before, after, ok := bytes.Cut(upsertBuf.Bytes(), []byte("__UPSERT_BATCH__"))
-	if !ok {
-		return 0, 0, fmt.Errorf("failed to cut upsert request")
-	}
-
 	return n.UpsertPrerendered(ctx, [][]byte{before, docsBuf.Bytes(), after})
 }
 
